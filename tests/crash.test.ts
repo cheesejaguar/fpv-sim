@@ -12,6 +12,21 @@ import { DEFAULT_WIND, Wind } from '../src/sim/wind';
 
 const finite = (q: QuadSim) => [q.s.pos.x, q.s.pos.z, q.s.vel.x, q.s.w.x, q.s.w.y, q.s.w.z, q.s.q.w, q.s.vbus, q.imu.gyroOut.x, ...q.motors.map((m) => m.s.omega)].every(Number.isFinite);
 
+test('turf ploughing cannot reverse an already stopped slide', () => {
+  const p = buildDrone(DEFAULT_SPEC).params;
+  const zero = { x: 0, y: 0, z: 0 };
+  const rotors = p.rotors.map((r) => ({ ...r, folding: true }));
+  // A single contact at the CG isolates the sliding impulse from air loads and rotation.
+  const colliders = [{ pos: zero, radius: 0.01, kind: 'motor' as const, rotor: -1 }];
+  const q = new QuadSim({ ...p, rotors, colliders, cdA: zero }, 8000);
+  const env = { world: new GroundPlane(), wind: new Wind(DEFAULT_WIND), wake: new WakeField(), ambientC: 20, altitudeOffset: 120, damageEnabled: false };
+  q.reset({ x: 0, y: 0, z: 0.005 });
+  q.s.vel.x = 0.01;
+  q.step(1 / 8000, env);
+  expect(q.s.touching).toBe(true);
+  expect(Math.abs(q.s.vel.x)).toBeLessThan(1e-10);
+});
+
 test.each([2000, 4000, 8000])('a torque-free tumble preserves rotational energy at %s Hz', (hz) => {
   const p = buildDrone(DEFAULT_SPEC).params;
   const zero = { x: 0, y: 0, z: 0 };

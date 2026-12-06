@@ -743,12 +743,21 @@ export class QuadSim {
       const digs = isProp || c.kind === 'motor';
       let mu = isProp ? Math.min(1, mat.friction + 0.3) : mat.friction;
       if (digs) mu += mat.snag * Math.min(1, depth / (0.3 * c.radius));
-      // Coulomb friction with sticking: at most mu*fn, and no more than stops this contact's share of
-      // the sliding in one step (vt / (dt * invM * nTouch)). That is static friction at the velocity
-      // level: a quad on a slope gentler than atan(mu) stays put instead of creeping down it at
-      // ~5 cm/s, and the force can never overshoot (it stays inside the explicit integrator's limit).
+      // Cap the combined sliding resistance at the force that stops this contact's share of slip
+      // in one step. Uncapped ploughing can reverse the slip and add energy during a turf strike.
       const plough = digs ? mat.plough * Math.min(depth, c.radius) : 0; // N/(m/s): tips cutting turf
-      const ftk = vt > 1e-6 ? Math.min(mu * fn, vt / (dt * invM * Math.max(1, nTouch))) / vt + plough : 0;
+      let slipLimit = 1 / (dt * invM * nTouch);
+      if (plough > 0 && vt > 1e-6 && mu * fn / vt + plough > slipLimit) {
+        // Only the lever arm perpendicular to slip contributes to the contact's angular response.
+        // Using the full radius here over-limits turf resistance and allows long skids.
+        const tangent = this.t3;
+        tangent.x = tx / vt; tangent.y = ty / vt; tangent.z = tz / vt;
+        rotateInv(tangent, s.q, tangent);
+        const lever = cross(this.t4, c.pos, tangent);
+        const lever2 = lever.x * lever.x + lever.y * lever.y + lever.z * lever.z;
+        slipLimit = 1 / (dt * (1 / p.mass + lever2 / this.iMin) * nTouch);
+      }
+      const ftk = vt > 1e-6 ? Math.min(mu * fn / vt + plough, slipLimit) : 0;
       const f = this.fTmp;
       f.x = fn * nx - ftk * tx; f.y = fn * ny - ftk * ty; f.z = fn * nz - ftk * tz;
       Fw.x += f.x; Fw.y += f.y; Fw.z += f.z;
