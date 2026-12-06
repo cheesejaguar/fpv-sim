@@ -34,8 +34,7 @@ async function session(script: (t: number, rc: Float32Array) => ToWorker | void,
   const g = globalThis as Record<string, unknown>;
   g.self = globalThis;
   g.postMessage = (m: FromWorker) => { msgs.push(m); };
-  let calls = 0;
-  const perf = vi.spyOn(performance, 'now').mockImplementation(() => { calls++; return now; });
+  const perf = vi.spyOn(performance, 'now').mockImplementation(() => now);
   const date = vi.spyOn(Date, 'now').mockImplementation(() => 1.7e12 + now);
   const mod = await import(/* @vite-ignore */ pathToFileURL(FW.pathname.replace(/^\/([A-Za-z]:)/, '$1')).href);
   // (a fresh module graph per session: spy on the copy the worker will import)
@@ -48,27 +47,42 @@ async function session(script: (t: number, rc: Float32Array) => ToWorker | void,
   const { IdbKv } = await import('../src/worker/kv');
   const get = opts.storage && vi.spyOn(IdbKv.prototype, 'get').mockImplementation(opts.storage.get.bind(opts.storage));
   const set = opts.storage && vi.spyOn(IdbKv.prototype, 'set').mockImplementation(opts.storage.set.bind(opts.storage));
+  // The next channel post marks the end of a tick. Deliver it explicitly after moving the
+  // fake clock, with no host timer and no live ports left over between worker imports.
+  let scheduled = false;
+  const channel = {
+    port1: { onmessage: null as ((ev: { data: number }) => void) | null },
+    port2: { postMessage: () => { scheduled = true; } },
+  };
   try {
-    await import('../src/worker/sim.worker');
+    const MessageChannel = globalThis.MessageChannel;
+    globalThis.MessageChannel = class {
+      port1 = channel.port1;
+      port2 = channel.port2;
+    } as unknown as typeof MessageChannel;
+    try { await import('../src/worker/sim.worker'); } finally { globalThis.MessageChannel = MessageChannel; }
     const onmessage = g.onmessage as (ev: { data: ToWorker }) => void;
     const sh = createShared();
     const settings: SimSettings = { ...DEFAULT_SETTINGS, mapId: 'field', paused: opts.paused ?? false, autoRate: false, wind: { speed: 3, direction: 200, turbulence: 1, gusts: 1 } };
     sh.rc.fill(1500); sh.rc[2] = 1000; sh.rc[4] = 1000; sh.rc[5] = 1000; sh.rc[6] = 1000; sh.rc[7] = 1000;
     onmessage({ data: { type: 'init', sab: sh.sab, spec: opts.spec ?? DEFAULT_SPEC, settings } });
     let spins = 0;
-    await (async () => { while (!msgs.some((m) => m.type === 'ready' || m.type === 'fwMissing')) { if (++spins > 600000) throw new Error('no boot'); await new Promise((r) => setTimeout(r, 0)); } })();
-    expect(msgs.find((m) => m.type === 'fwMissing')).toBeUndefined();
+    while (!scheduled && !msgs.some((m) => m.type === 'fatal')) {
+      if (++spins > 30000) throw new Error('no boot');
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    expect(msgs.find((m) => m.type === 'fatal' || m.type === 'fwMissing')).toBeUndefined();
+    expect(msgs.some((m) => m.type === 'ready')).toBe(true);
     const recs: number[][] = [];
     let read = Atomics.load(sh.ctrl, 1);
     const drain = () => {
       const head = Atomics.load(sh.ctrl, 1);
       for (; read < head; read++) { const o = (read % RING_N) * REC; recs.push(Array.from(sh.ring.subarray(o, o + REC))); }
     };
-    drain(); const t0 = recs.length ? recs[recs.length - 1][R.t] : 0;
     // 2 ms of wall time per round: the loop steps exactly that much sim time (timeScale 1)
     const marks: number[] = [];
     for (let k = 0; k < seconds * 500; k++) {
-      const tSim = recs.length ? recs[recs.length - 1][R.t] - t0 : 0;
+      const tSim = recs.length ? recs[recs.length - 1][R.t] : 0;
       const msg = script(tSim, sh.rc);
       if (msg) {
         const n0 = msgs.length;
@@ -80,16 +94,16 @@ async function session(script: (t: number, rc: Float32Array) => ToWorker | void,
         if (want) while (!msgs.slice(n0).some((m) => m.type === want)) { if (++w > 200000) throw new Error(`no ${want}`); await new Promise((r) => setTimeout(r, 0)); }
         drain(); marks.push(recs.length);
       }
-      // the loop reads the clock a few times per iteration and steps synchronously within one: two
-      // iterations after the clock moved, everything that time allows has been stepped
+      await new Promise<void>((resolve) => setImmediate(resolve));
       now += 2;
-      const c0 = calls;
-      let w = 0;
-      while (calls < c0 + 8) { if (++w > 100000) throw new Error('loop stalled'); await new Promise((r) => setTimeout(r, 0)); }
+      scheduled = false;
+      channel.port1.onmessage!({ data: 0 });
+      if (!scheduled) throw new Error(`worker loop stopped: ${JSON.stringify(msgs.at(-1))}`);
       drain();
     }
     return { recs, msgs, marks };
   } finally {
+    channel.port1.onmessage = null;
     perf.mockRestore(); date.mockRestore(); prefetch.mockRestore(); load.mockRestore();
     mockAp?.mockRestore(); mockApUrl?.mockRestore(); get?.mockRestore(); set?.mockRestore();
     (g.self as { onmessage?: unknown }).onmessage = null;
