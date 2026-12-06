@@ -524,7 +524,7 @@ export class QuadSim {
     }
   }
 
-  /** Semi-implicit Euler over dt: forces Fw (world, N), torques Tq (body, N·m), rotor angular momentum h (body). */
+  /** Advance the rigid body with world forces, body torques and body-frame rotor angular momentum. */
   private integrate(Fw: V3, Tq: V3, h: V3, dt: number): void {
     const p = this.p, s = this.s, m = p.mass;
     s.accWorld.x = Fw.x / m; s.accWorld.y = Fw.y / m; s.accWorld.z = Fw.z / m - G0;
@@ -533,19 +533,35 @@ export class QuadSim {
     rotateInv(s.specForce, s.q, sfw);
     s.vel.x += s.accWorld.x * dt; s.vel.y += s.accWorld.y * dt; s.vel.z += s.accWorld.z * dt;
     s.pos.x += s.vel.x * dt; s.pos.y += s.vel.y * dt; s.pos.z += s.vel.z * dt;
-    // Euler: I*wdot = tau - w x (I*w + h)
-    const I = p.inertia, w = s.w;
+    // The gyroscopic term does no work. A single Euler update adds rotational energy on each
+    // step of an off-axis spin, which can turn an otherwise finite crash tumble into a runaway.
+    // Evaluate angular acceleration at the midpoint angular velocity.
+    const w = s.w, mid = this.t2;
+    this.angularAcceleration(mid, w, Tq, h);
+    const half = dt * 0.5;
+    mid.x = w.x + mid.x * half;
+    mid.y = w.y + mid.y * half;
+    mid.z = w.z + mid.z * half;
+    const dw = this.t3;
+    this.angularAcceleration(dw, mid, Tq, h);
+    w.x += dw.x * dt;
+    w.y += dw.y * dt;
+    w.z += dw.z * dt;
+    qintegrate(s.q, w, dt);
+  }
+
+  /** Euler's rigid-body equation, I·dw/dt = torque − w × (I·w + h). */
+  private angularAcceleration(out: V3, w: V3, torque: V3, h: V3): void {
+    const I = this.p.inertia, Ii = this.Iinv;
     const Iwx = I.xx * w.x - I.xy * w.y - I.xz * w.z + h.x;
     const Iwy = -I.xy * w.x + I.yy * w.y - I.yz * w.z + h.y;
     const Iwz = -I.xz * w.x - I.yz * w.y + I.zz * w.z + h.z;
-    const gx = Tq.x - (w.y * Iwz - w.z * Iwy);
-    const gy = Tq.y - (w.z * Iwx - w.x * Iwz);
-    const gz = Tq.z - (w.x * Iwy - w.y * Iwx);
-    const Ii = this.Iinv;
-    w.x += (Ii[0] * gx + Ii[1] * gy + Ii[2] * gz) * dt;
-    w.y += (Ii[3] * gx + Ii[4] * gy + Ii[5] * gz) * dt;
-    w.z += (Ii[6] * gx + Ii[7] * gy + Ii[8] * gz) * dt;
-    qintegrate(s.q, w, dt);
+    const gx = torque.x - (w.y * Iwz - w.z * Iwy);
+    const gy = torque.y - (w.z * Iwx - w.x * Iwz);
+    const gz = torque.z - (w.x * Iwy - w.y * Iwx);
+    out.x = Ii[0] * gx + Ii[1] * gy + Ii[2] * gz;
+    out.y = Ii[3] * gx + Ii[4] * gy + Ii[5] * gz;
+    out.z = Ii[6] * gx + Ii[7] * gy + Ii[8] * gz;
   }
 
   /**
