@@ -257,6 +257,7 @@ a.gm-btn { text-decoration: none; }
 .lb-drone { color: #cbd5e1; }
 .gm-table.lb .lb-date { color: var(--gm-fg-muted); font-size: 14px; }
 .gm-table.lb td.lb-watch { padding-top: 8px; padding-bottom: 8px; }
+.lb-replay-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .lb-watch-btn { min-height: 40px; padding: 0 14px; font-size: 14px; }
 .lb-watch-btn svg { width: 16px; height: 16px; }
 .lb-noreplay { font-size: 13px; color: var(--gm-fg-muted); white-space: nowrap; }

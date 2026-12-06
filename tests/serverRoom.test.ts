@@ -2,6 +2,7 @@
 // reaches the directory and storage (hello flood, debounce, private rooms), hibernation restore,
 // empty-room cleanup, and the Worker's /rooms cache and upgrade gates.
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
+import { HEAT_COUNTDOWN_MS, HEAT_DURATION_MS, PROTOCOL } from '../src/net/protocol';
 
 // index.ts is typed against @cloudflare/workers-types (server/ only): load it untyped so the app's
 // tsconfig doesn't have to know Workers types.
@@ -184,6 +185,35 @@ describe('Room durable object', () => {
     const b = await join('Bo', { room: { name: 'Fresh', public: true } });
     expect(b.last('welcome').map).toBeNull();
     expect(e.calls[2].body).toMatchObject({ name: 'Fresh', host: 'Bo' });
+  });
+
+  test('heat alarms survive a hibernation and a pilot can reclaim the last flight after disconnecting', async () => {
+    const { r, state, e, join } = await room();
+    const resume = 'a'.repeat(32);
+    const a = await join('Ann', { v: PROTOCOL, map: 'field', resume });
+    await r.webSocketMessage(a, JSON.stringify({ t: 'heat_open', map: 'field', laps: 2 }));
+    const id = a.last('heat').heat.id;
+    await r.webSocketMessage(a, JSON.stringify({ t: 'heat_ready', id, ready: true }));
+    const start = 1_000_000 + HEAT_COUNTDOWN_MS;
+    expect(state.storage.alarm).toBe(start);
+    expect(state.storage.data.has('heat')).toBe(true);
+    await r.webSocketClose(a, 1006);
+    expect(state.storage.data.has('heat')).toBe(true); // no sockets left, but the entry is reserved
+    const { r: woke, join: rejoin } = await room(state, e);
+    const b = await rejoin('Ann', { v: PROTOCOL, resume });
+    expect(b.last('welcome')).toMatchObject({ id: 1, map: 'field' });
+    expect(b.last('heat').heat).toMatchObject({ phase: 'countdown', id, startAt: start });
+    await fire(woke, state, start);
+    expect(b.last('heat').heat.phase).toBe('running');
+    const spectator = await rejoin('Watcher', { v: PROTOCOL, role: 'spectator' });
+    expect(spectator.last('heat').heat.phase).toBe('running');
+    // The post-join hello alarm fires first. It then re-arms the scheduled heat deadline.
+    if (state.storage.alarm !== null && state.storage.alarm < start + HEAT_DURATION_MS) {
+      await fire(woke, state, state.storage.alarm);
+    }
+    expect(state.storage.alarm).toBe(start + HEAT_DURATION_MS);
+    await fire(woke, state, start + HEAT_DURATION_MS);
+    expect(spectator.last('heat').heat).toMatchObject({ phase: 'finished', racers: [{ dnf: true }] });
   });
 });
 

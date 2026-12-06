@@ -76,12 +76,12 @@ export async function loadLocalMap(files: Map<string, Blob>): Promise<{ id: stri
  * `name` picks (a user map: its "u-…" id, info.user set). Listeners (main.ts) forward it to the
  * worker. Throws MapFormatError with every problem found.
  */
-export async function registerPackage(files: Map<string, Blob>, name: (doc: MapDocV1) => { id: string; info: PackageInfo }): Promise<{ id: string; info: PackageInfo; warnings: string[]; stats: MapStats }> {
+export async function registerPackage<T extends PackageInfo>(files: Map<string, Blob>, name: (doc: MapDocV1) => { id: string; info: T }): Promise<{ id: string; info: T; warnings: string[]; stats: MapStats }> {
   const { loadMapPackage, packageEntry, urlTableSource } = await import('./mapFormat'); // loaded on first use
   const urls: Record<string, string> = {};
   for (const [p, b] of files) urls[p] = URL.createObjectURL(b);
   const src: PackageSource = { ...urlTableSource(urls), list: async () => [...files].map(([path, b]) => ({ path, size: b.size })) };
-  let m, id: string, info: PackageInfo;
+  let m, id: string, info: T;
   try { m = await loadMapPackage(src, { checkAssets: true }); ({ id, info } = name(m.doc)); }
   catch (e) { for (const u of Object.values(urls)) URL.revokeObjectURL(u); throw e; }
   const old = loaded.get(id);

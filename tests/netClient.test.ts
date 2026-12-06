@@ -265,6 +265,101 @@ describe('MultiplayerClient', () => {
     expect(mp.versionNotes()).toEqual(['Bo uses an older version', 'Di uses a newer version (reload to update)']);
   });
 
+  test('a spectator follows live pilot poses, falls back on leave, and sends no flight data', () => {
+    mp.join('ABCDE', { ...ME, role: 'spectator' });
+    const ws = last();
+    ws.open();
+    expect(ws.msgs()[0]).toMatchObject({ role: 'spectator' });
+    ws.recv(welcome(1, [{ id: 2, name: 'First' }, { id: 3, name: 'Watcher', role: 'spectator' }, { id: 4, name: 'Second' }], { role: 'spectator' }));
+    expect(mp.spectating).toBe(true);
+    expect(mp.spectatorPilotId).toBe(2);
+    expect(mp.spectatorPilots.map(({ info }) => info.id)).toEqual([2, 4]);
+    mp.selectSpectatorPilot(3);
+    expect(mp.spectatorPilotId).toBe(2);
+    mp.selectSpectatorPilot(4);
+    mp.setSpectatorCamera('orbit');
+    expect(mp.spectatorPilotId).toBe(4);
+    expect(mp.spectatorCamera).toBe('orbit');
+    ws.recv({ t: 'leave', id: 4 });
+    expect(mp.spectatorPilotId).toBe(2);
+
+    ws.recv({ t: 's', id: 2, p: [1, 2, 3], q: [1, 0, 0, 0], r: 0, a: 0 });
+    expect(mp.poseOf(mp.peers.get(2)!, 100)?.p).toEqual([1, 2, 3]);
+    ws.sent = [];
+    expect(mp.poseDue(1000)).toBe(false);
+    mp.sendPose(1000, [0, 0, 0], [1, 0, 0, 0], 0, false);
+    mp.sendLap(1, 10, 10);
+    mp.sendMap('bando');
+    expect(ws.sent).toEqual([]);
+
+    mp.setRole('pilot');
+    expect(ws.msgs()).toEqual([{ t: 'role', role: 'pilot' }]);
+    ws.recv({ t: 'role', role: 'pilot' });
+    expect(mp.spectating).toBe(false);
+    expect(mp.poseDue(1000)).toBe(true);
+  });
+
+  test('a legacy relay never gets heat commands, and explicitly requested spectating needs role support', () => {
+    mp.join('ABCDE', ME);
+    last().open();
+    last().recv(welcome(1, [], { v: 2 }));
+    last().sent = [];
+    mp.openHeat(4);
+    mp.setHeatReady(true);
+    mp.setRole('spectator');
+    expect(last().sent).toEqual([]);
+    mp.join('ABCDE', { ...ME, role: 'spectator' });
+    last().open();
+    last().recv(welcome(1, [], { v: 2 }));
+    expect(mp.status).toBe('error');
+    expect(mp.error).toContain('does not support spectators');
+    expect(last().closedWith).toBe(1000);
+  });
+
+  test('uses the relay clock for countdown and resumes unacknowledged laps after a drop', () => {
+    const epoch = 1_700_000_000_000;
+    const racer = { id: 1, name: 'Ann', color: '#ff7a1a', ready: true, connected: true, laps: 0,
+      bestMs: null, splitMs: null, finishMs: null, dnf: false };
+    const heat = { id: epoch, map: 'field', laps: 2, phase: 'countdown', startAt: epoch + 4400, endAt: epoch + 60_000, racers: [racer] };
+    const update = (now: number, patch: object = {}) =>
+      last().recv({ t: 'heat', host: 1, now: epoch + now, heat: { ...heat, ...patch } });
+    mp.join('ABCDE', ME);
+    const ws = last();
+    ws.open(); ws.recv(welcome(1));
+    const resume = ws.msgs()[0].resume;
+    vi.setSystemTime(200);
+    ws.recv({ t: 'heat_clock', c: 0, now: epoch + 100 });
+    vi.setSystemTime(1000);
+    update(400); // delayed broadcast, but the clock sample still points to relay time +1000
+    expect(mp.heatStartInMs()).toBe(3400);
+    expect(mp.heatPhase(4399)).toBe('countdown');
+    expect(mp.heatPhase(4400)).toBe('running');
+    expect(mp.mapLocked).toBe(true);
+    ws.sent = [];
+    mp.sendHeatLap(2);
+    expect(ws.sent).toEqual([]); // pre-start
+    update(1000, { laps: -3 }); // reject a malformed snapshot without losing the current heat
+    expect(mp.heat?.laps).toBe(2);
+    vi.setSystemTime(7700);
+    update(7700, { phase: 'running' });
+    mp.sendHeatLap(3.145);
+    expect(ws.msgs().at(-1)).toEqual({ t: 'heat_lap', id: epoch, lap: 1, lastMs: 3145 });
+    ws.drop();
+    vi.advanceTimersByTime(1000);
+    expect(last()).not.toBe(ws);
+    last().open();
+    expect(last().msgs()[0].resume).toBe(resume);
+    last().recv(welcome(1));
+    update(8700, { phase: 'running' });
+    expect(last().msgs().at(-1)).toEqual({ t: 'heat_lap', id: epoch, lap: 1, lastMs: 3145 });
+    update(8700, { phase: 'running', racers: [{ ...racer, laps: 1, bestMs: 3145, splitMs: 4300 }] });
+    mp.sendHeatLap(2);
+    expect(last().msgs().filter((m) => m.t === 'heat_lap').map((m) => m.lap)).toEqual([1, 2]);
+    update(8700, { phase: 'finished', racers: [{ ...racer, laps: 2, finishMs: 4300 }] });
+    expect(mp.heatPhase()).toBe('finished');
+    expect(mp.mapLocked).toBe(false);
+  });
+
   test('poses are timed by sender clock: network jitter does not wobble the playback', () => {
     mp.join('ABCDE', ME);
     last().open(); last().recv(welcome(1, [{ id: 2, name: 'Bo' }]));

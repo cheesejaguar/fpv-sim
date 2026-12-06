@@ -10,22 +10,29 @@ import { opsEventText } from './app/opsText';
 import { AppCtx, makeLog } from './app/context';
 import { initDvr } from './app/dvr';
 import { parseReplayLink } from './app/replayLink';
+import type { FreestyleEnd } from './app/freestyle';
 import { startFrameLoop } from './app/frameLoop';
+import type { Garage } from './app/garage';
 import { HudController } from './app/hudController';
 import { SpectrumView, SticksView } from './app/instruments';
 import { courseOf, LapBoard } from './app/leaderboard';
 import { KEYS, load, save, validSim, validSpec, validView } from './app/persist';
 import { newDrill, newRace, onGate, onRespawn, resetLaps, toggleDrill } from './app/race';
+import { selectRaceGhost, type RaceLapSource } from './app/raceGhost';
 import { LapRecorder } from './app/replayRecorder';
+import type { WeeklyTrials } from './app/weekly';
+import type { ViewSettings } from './app/viewSettings';
 import { markPoint, newPractice, onPracticeMessage, onPracticeTelemetry, PRACTICE_KEYS, recallPoint } from './app/practice';
-import { buildDrone, DroneBuild, DroneSpec, hasPropTable, preloadPropTable } from './builder/derive';
+import { buildDrone, DroneBuild, DroneSpec, hasPropTable, preloadPropTable, PRESETS } from './builder/derive';
+import type { WeeklyEvent } from '../server/src/weeklyCore';
+import type { FlightLesson } from './training/flightSchool';
 import type { EditorHost } from './editor/host';
 import { droneClass } from './builder/droneClass';
 import { InputManager, SimAction } from './input/gamepad';
 import { isLocalMap, onLocalMap } from './maps/localMaps';
 import { hasMap, MAP_LIST, MAPS, preloadMap } from './maps/maps';
 import { PrimitiveWorld, withCourse, withSpawn } from './maps/world';
-import { MultiplayerClient } from './net/multiplayer';
+import { MultiplayerClient, type RoomRole } from './net/multiplayer';
 import { isUserMapId } from './net/protocol';
 import { installUserMaps } from './app/userMapsHost';
 import { MotorAudio } from './render/audio';
@@ -41,7 +48,6 @@ import { Blackbox } from './ui/blackbox';
 import { el } from './ui/dom';
 import { EASY_SPEC, GameMenu, GameMode } from './ui/menu/gameMenu';
 import { inviteLink, loadPilot, multiplayerPanel } from './ui/multiplayerPanel';
-import { settingsPanel, ViewSettings } from './ui/settingsPanel';
 import { createShared, newestTime, R, REC, sampleRing, SimSettings } from './worker/shared';
 
 // debugging handle window.__fpv (installed at the end): in dev builds, with ?debug in the URL, or
@@ -70,6 +76,8 @@ const appEl = document.getElementById('app')!;
 // first run starts on the easiest quad (65 mm tiny whoop); after that, whatever the pilot flew last
 // (a saved build with parts this version doesn't have falls back to the whoop too)
 const spec0: DroneSpec = load(KEYS.spec, (r) => validSpec(r, EASY_SPEC));
+let garage: Garage | undefined;
+let trials: WeeklyTrials | undefined;
 const sim0: SimSettings = load(KEYS.sim, validSim);
 chosenHz = sim0.physicsHz;
 const view0: ViewSettings = load(KEYS.view, validView);
@@ -153,7 +161,17 @@ bridge.onMessage = (m) => {
     case 'practice': onPracticeMessage(ctx, m); break;
     case 'log': ctx.log(m.text); apiHost.onLog(m.text); break;
     case 'opsEvent': ctx.log(opsEventText(m.e)); apiHost.onOps(m.e); break;
-    case 'gate': onGate(ctx, m.gate, m.t); apiHost.onGate(m.gate, m.t); break;
+    case 'gate': {
+      if (!roomControlsLocked() && gameMenu.activeMode !== 'freestyle') {
+        const lap = onGate(ctx, m.gate, m.t);
+        if (lap) {
+          trials?.onLap(lap);
+          if (!lap.invalid && ctx.mp.heatPhase() === 'running' && ctx.mp.myHeatRacer) ctx.mp.sendHeatLap(lap.lapMs / 1000);
+        }
+      }
+      apiHost.onGate(m.gate, m.t);
+      break;
+    }
     case 'mavlink': apiHost.onMavlink(m.data); break;
     case 'detect': if (m.on) ctx.log(`Detected by ${m.name}`); break; // (the HUD alert reads the shared flags)
     case 'spectrum': spectrum.onSpectrum(m.spec); break;
@@ -172,8 +190,18 @@ bridge.onMessage = (m) => {
 
 // ---------------------------------------------------------------------------------------------
 // Settings changes
-function sendReset(fullBattery = false) { ctx.input.disarm(); onRespawn(ctx); apiHost.onRespawn(); ctx.send({ type: 'reset', repair: true, fullBattery }); }
-function teleport(p: { x: number; y: number; z: number }, yawDeg = 0) { onRespawn(ctx); apiHost.onRespawn(); ctx.send({ type: 'reset', repair: true, at: { x: p.x, y: p.y, z: p.z, yawDeg } }); }
+let freestyleLaunch = 0;
+function stopFreestyle(reason: FreestyleEnd) { ++freestyleLaunch; ctx.freestyle?.end(reason); }
+function sendReset(fullBattery = false) {
+  stopFreestyle('Reset');
+  ctx.input.disarm(); onRespawn(ctx); apiHost.onRespawn();
+  ctx.send({ type: 'reset', repair: true, fullBattery });
+}
+function teleport(p: { x: number; y: number; z: number }, yawDeg = 0) {
+  stopFreestyle('Flight changed');
+  onRespawn(ctx); apiHost.onRespawn();
+  ctx.send({ type: 'reset', repair: true, at: { x: p.x, y: p.y, z: p.z, yawDeg } });
+}
 
 // The control API (src/app/apiHost.ts): a program flying through window.fpvSim or a local relay
 const apiHost = new ApiHost({
@@ -196,11 +224,16 @@ const apiHost = new ApiHost({
 
 let specSeq = 0;
 function applySpec(s: DroneSpec) {
+  garage?.leave();
+  ctx.input.disarm();
+  ctx.send({ type: 'spec', spec: s });
+  adoptSpec(s);
+}
+function adoptSpec(s: DroneSpec) {
+  stopFreestyle('Flight changed');
   ctx.replay?.close(); // a replay on screen puts the live quad back first
   ctx.spec = s; store(KEYS.spec, s);
   ctx.mountQ = cameraMountQuat(s.cameraUptiltDeg);
-  ctx.input.disarm();
-  ctx.send({ type: 'spec', spec: s });
   // the rendered quad: a prop whose precomputed BEMT table isn't here yet waits for it (a short
   // download) instead of building it on the main thread (~1.2 s); the newest spec wins
   const n = ++specSeq;
@@ -218,6 +251,8 @@ function showBuild(s: DroneSpec) {
 }
 
 let applyingRoomMap = false;
+let heatRules: { key: string; map: string; previous: Pick<SimSettings, 'timeScale' | 'wind'> } | null = null;
+const heatWind = { speed: 0, direction: 0, turbulence: 0, gusts: 0 };
 /** Rebuild the rendered scene of the current map (new map, or the time of day changed). */
 function rebuildScene() {
   ctx.replay?.close();
@@ -231,11 +266,16 @@ function showMap(id: string) {
   resetLaps(ctx);
 }
 function applySim(s: SimSettings, reloadMap = false) {
+  if (heatRules) s = { ...s, mapId: heatRules.map, courseId: '', spawnId: '', timeScale: 1, wind: heatWind };
+  else if ((ctx.mp.spectating || ctx.mp.mapLocked) && ctx.mp.map && hasMap(ctx.mp.map)) {
+    s = { ...s, mapId: ctx.mp.map, courseId: '', spawnId: '' };
+  }
   const shown = ctx.map.id; // what is on screen (and what the physics flew so far)
   const mapChanged = reloadMap || s.mapId !== ctx.sim.mapId || (s.courseId ?? '') !== (ctx.sim.courseId ?? '') || (s.spawnId ?? '') !== (ctx.sim.spawnId ?? '');
+  if (mapChanged || s.timeScale !== ctx.sim.timeScale) stopFreestyle('Flight changed');
   // the pilot picked another physics rate: that one is theirs (and the governor's no longer applies)
   if (s.physicsHz !== ctx.sim.physicsHz) { chosenHz = s.physicsHz; governedHz = null; }
-  ctx.sim = s; storeSim(s);
+  ctx.sim = s; storeSim(heatRules ? { ...s, ...heatRules.previous } : s);
   // loading is async (Quake maps fetch their sources): remember now whether the room asked for it
   const fromRoom = applyingRoomMap;
   if (mapChanged) void preloadMap(s.mapId).then(() => {
@@ -286,32 +326,42 @@ function applyView(v: ViewSettings) {
 // ---------------------------------------------------------------------------------------------
 // Input: poll fast (250 Hz) for low latency, independent of the render rate
 const input = ctx.input;
-input.onReset = () => { onRespawn(ctx); apiHost.onRespawn(); ctx.send({ type: 'reset', repair: true }); };
+input.onReset = () => {
+  if (roomControlsLocked()) return;
+  stopFreestyle('Reset');
+  onRespawn(ctx); apiHost.onRespawn();
+  ctx.send({ type: 'reset', repair: true });
+};
 input.onMenu = () => (ctx.editor ? ctx.editor.onMenu() : gameMenu.toggle());
 input.onAction = (a) => simAction(a);
 /** Shared by keyboard keys and controller buttons (B, D-pad). */
 function simAction(a: SimAction) {
+  if (roomControlsLocked()) return;
   if (a === 'camera') { const order: ViewSettings['view'][] = ['fpv', 'chase', 'los']; applyView({ ...ctx.view, view: order[(order.indexOf(ctx.view.view) + 1) % 3] }); }
   if (a === 'telemetry') applyView({ ...ctx.view, telemetry: !ctx.view.telemetry });
-  if (a === 'drill') { toggleDrill(ctx); gameMenu.activeMode = ctx.drill.on ? 'drill' : gameMenu.activeMode === 'drill' ? 'free' : gameMenu.activeMode; } // the pause menu's Respawn keeps it
+  if (a === 'drill' && !heatRules) { stopFreestyle('Flight changed'); toggleDrill(ctx); gameMenu.activeMode = ctx.drill.on ? 'drill' : gameMenu.activeMode === 'drill' ? 'free' : gameMenu.activeMode; } // the pause menu's Respawn keeps it
   if (a === 'battery') sendReset(true);
   if (a === 'spectrum') ctx.send({ type: 'spectrum', on: spectrum.toggle() });
   if (a === 'markPoint') markPoint(ctx);
-  if (a === 'recallPoint') recallPoint(ctx, () => { ctx.link.reset(); apiHost.onRespawn(); });
+  if (a === 'recallPoint' && !heatRules) recallPoint(ctx, () => { stopFreestyle('Reset'); ctx.link.reset(); apiHost.onRespawn(); });
 }
 // ~1 kHz, timestamped samples into the shared stick ring (~125 Hz while a menu has the controls and the
 // simulation is paused; back to full rate the moment the menu hands them back)
 // (a program flying through the control API replaces the pilot's channels; the pad is still polled
 // for the menu and for taking the controls back)
-const stickPoller = WorkerBridge.pollSticks(sh, () => { const ch = input.poll(); return apiHost.rc ?? ch; }, () => (apiHost.rc ? null : input.active), { slow: () => input.suspended });
+const parkedChannels = new Float32Array([1500, 1500, 1000, 1500, 1000, 1000, 1000, 1000, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500]);
+const stickPoller = WorkerBridge.pollSticks(sh, () => {
+  const ch = input.poll();
+  return roomControlsLocked() || garage?.switching ? parkedChannels : apiHost.rc ?? ch;
+}, () => (apiHost.rc ? null : input.active), { slow: () => input.suspended });
 input.onResume = stickPoller.wake;
 window.addEventListener('keydown', (e) => {
   if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
   if (ctx.menuOpen) return; // the menu handles its own keys
   if (e.repeat) return; // one action per press (held R spammed resets, C cycled cameras)
   if (e.code === 'Escape') gameMenu.toggle();
-  if (e.code === 'KeyR') sendReset();
-  if (e.code === 'KeyL' && !Atomics.load(ctx.sh.ctrl, 5)) gameMenu.openInitials(); // post a new personal best (disarmed)
+  if (e.code === 'KeyR' && !roomControlsLocked()) sendReset();
+  if (e.code === 'KeyL' && !roomControlsLocked() && !Atomics.load(ctx.sh.ctrl, 5)) gameMenu.openInitials(); // post a new personal best (disarmed)
   const a = ({ KeyC: 'camera', KeyH: 'telemetry', KeyG: 'drill', KeyB: 'battery', KeyF: 'spectrum', [`Key${PRACTICE_KEYS.markPoint}`]: 'markPoint', [`Key${PRACTICE_KEYS.recallPoint}`]: 'recallPoint' } as Record<string, SimAction>)[e.code];
   if (a) simAction(a);
 });
@@ -335,16 +385,41 @@ function applyRoomMap(m: string) {
   ctx.log(`Room switched the map to ${MAP_LIST[m]?.name ?? m}`);
 }
 ctx.mp.onMap = (m) => {
-  if (m === ctx.sim.mapId) return;
+  if (m === ctx.sim.mapId && !ctx.sim.courseId && !ctx.sim.spawnId) return;
   // a user map this pilot doesn't have: a consent card, then download + verify (userMapsHost.ts)
   if (!hasMap(m)) { if (isUserMapId(m)) void userMaps.offerRoomMap(m); return; }
   applyRoomMap(m);
 };
 /** room: name / visibility, used if we are the first pilot in (the host) */
-function joinRoom(code: string, room?: { name: string; public: boolean }) {
+function joinRoom(code: string, room?: { name: string; public: boolean }, role?: RoomRole) {
+  trials?.stop();
+  stopFreestyle('Flight changed');
+  selectRaceGhost(ctx, null);
   const p = loadPilot();
-  ctx.mp.join(code, { name: p.name, color: p.color, frame: ctx.build.info.components.frame.sizeClass, map: ctx.sim.mapId, room });
+  ctx.mp.join(code, { name: p.name, color: p.color, frame: ctx.build.info.components.frame.sizeClass, map: ctx.sim.mapId, room, role });
   history.replaceState(null, '', inviteLink(code));
+}
+
+function roomControlsLocked() {
+  const { mp } = ctx;
+  return mp.spectating || (!!mp.myHeatRacer && mp.heatPhase() === 'countdown');
+}
+
+function syncRoomHeat() {
+  const { mp } = ctx, heat = mp.heat, phase = mp.heatPhase();
+  if (heat && mp.myHeatRacer && !mp.spectating && (phase === 'countdown' || phase === 'running') && hasMap(heat.map)) {
+    const key = `${mp.room}:${heat.id}`;
+    if (heatRules?.key === key) return;
+    const previous = heatRules?.previous ?? { timeScale: ctx.sim.timeScale, wind: ctx.sim.wind };
+    heatRules = { key, map: heat.map, previous };
+    applySim(ctx.sim);
+    gameMenu.activeMode = 'race';
+    startFlight('race');
+  } else if (heatRules && (!mp.active || mp.spectating || phase === 'finished' || !heat)) {
+    const { previous } = heatRules;
+    heatRules = null;
+    applySim({ ...ctx.sim, ...previous });
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -381,10 +456,96 @@ function blackboxPanel(): HTMLElement {
   return root;
 }
 /** New game / respawn from the menu: repaired quad, fresh battery, the chosen mode. */
-function startFlight(mode: GameMode) {
+function startFlight(mode: GameMode, restart = false) {
+  if (!restart) trials?.stop();
+  if (mode !== 'race') selectRaceGhost(ctx, null);
   toggleDrill(ctx, mode === 'drill');
   resetLaps(ctx);
   sendReset(true);
+  if (mode === 'freestyle') {
+    const launch = freestyleLaunch, mapId = ctx.sim.mapId;
+    void Promise.all([import('./app/freestyle'), preloadMap(mapId), bridge.sync()]).then(([{ FreestyleRun }]) => {
+      if (launch !== freestyleLaunch || ctx.map.id !== mapId) return;
+      ctx.freestyle ??= new FreestyleRun();
+      ctx.freestyle.start(ctx.map, ctx.sh);
+    }).catch((e) => ctx.log(`Freestyle could not load the map: ${e instanceof Error ? e.message : e}`));
+  }
+}
+
+function leaveRoomForSolo() {
+  if (!ctx.mp.room) return;
+  ctx.mp.leave();
+  history.replaceState(null, '', location.pathname);
+}
+
+async function startFlightLesson(lesson: FlightLesson) {
+  const { trainingSession } = await import('./training/session');
+  leaveRoomForSolo();
+  stopFreestyle('Flight changed');
+  trials?.stop();
+  selectRaceGhost(ctx, null);
+  gameMenu.activeMode = lesson.id === 'first-lap' ? 'race' : 'free';
+  const session = trainingSession({ ctx, api: apiHost, fly: () => { toggleDrill(ctx, false); gameMenu.resume(); } });
+  await session.startLesson(lesson, () => gameMenu.open('flightSchool'));
+}
+
+async function raceSetup(target: Pick<RaceLapSource, 'map' | 'course' | 'cls'>) {
+  const current = ctx.spec;
+  const spec = droneClass(current) === target.cls ? current : PRESETS.find((preset) => droneClass(preset) === target.cls);
+  if (!spec) throw new Error('Select a drone in the same class before starting this race.');
+  if (!hasMap(target.map)) throw new Error('This course’s map is not installed.');
+  await Promise.all([preloadMap(target.map), preloadPropTable(spec.prop), preloadDroneMesh(spec)]);
+  const map = withCourse(MAPS[target.map](), target.course);
+  if (!map.gates.length || courseOf(map) !== target.course) throw new Error('This race course is unavailable.');
+  return { map, spec };
+}
+
+function launchRace(map: string, course: string, spec: DroneSpec) {
+  leaveRoomForSolo();
+  if (spec !== ctx.spec) applySpec(structuredClone(spec));
+  applySim({ ...ctx.sim, mapId: map, courseId: course, spawnId: '', timeScale: 1 });
+  selectRaceGhost(ctx, null);
+  gameMenu.activeMode = 'race';
+  startFlight('race');
+}
+
+async function raceLap(bytes: Uint8Array, source: RaceLapSource, stillCurrent: () => boolean) {
+  const { prepareRaceGhost } = await import('./app/raceGhost');
+  const { map, spec } = await raceSetup(source);
+  const ghost = await prepareRaceGhost(bytes, source, map, spec);
+  if (!stillCurrent()) return false;
+  launchRace(source.map, source.course, spec);
+  selectRaceGhost(ctx, ghost);
+  return true;
+}
+
+const loadTrials = () => import('./app/weekly').then(({ WeeklyTrials }) => (trials ??= new WeeklyTrials()));
+async function startWeekly(event: WeeklyEvent, stillCurrent: () => boolean) {
+  const [{ spec }, weekly] = await Promise.all([raceSetup(event), loadTrials()]);
+  if (!stillCurrent()) return;
+  launchRace(event.map, event.course, spec);
+  weekly.start(event);
+  gameMenu.resume();
+}
+
+async function activateGarageBuild(spec: DroneSpec, tune: string | null) {
+  const { saveTuneBackup } = await import('./bf/tunes');
+  if (Atomics.load(sh.ctrl, 5)) throw new Error('Disarm the aircraft before switching builds.');
+  if (heatRules) throw new Error('Finish the current heat before switching builds.');
+  input.disarm();
+  const before = specSeq;
+  const result = await bridge.garageApply(spec, tune);
+  if (!result.ok) throw new Error(result.message);
+  if (result.backup && !saveTuneBackup(result.backup)) ctx.log('The previous Betaflight tune could not be saved in this browser.');
+  if (before !== specSeq) throw new Error('Another build was selected during the switch.');
+  adoptSpec(spec);
+  flushStore();
+}
+
+async function captureGarageTune() {
+  const { captureTune } = await import('./bf/tunes');
+  if (Atomics.load(sh.ctrl, 5)) throw new Error('Disarm the aircraft before capturing its tune.');
+  return captureTune(bridge);
 }
 /**
  * A settings tab whose code loads the first time it is opened (the Controller, Betaflight and Drone
@@ -414,7 +575,13 @@ const bfLazy = lazyTab(() => Promise.all([import('./ui/bfPanel'), import('./bf/d
   setPropsOut: (out) => applySpec({ ...ctx.spec, propDirection: out ? 'props-out' : 'props-in' }),
   factoryReset: () => ctx.send({ type: 'factoryReset' }),
 }));
-const builderLazy = lazyTab(() => import('./ui/builderPanel'), (m) => m.builderPanel(() => ctx.spec, (s) => { applySpec(s); gameMenu.resume(); }));
+const loadGarage = () => import('./app/garage').then(({ Garage }) => (garage ??= new Garage(ctx.spec)));
+const builderLazy = lazyTab(() => Promise.all([import('./ui/builderPanel'), loadGarage()]), ([m, builds]) => m.builderPanel(() => ctx.spec, (s) => { applySpec(s); gameMenu.resume(); }, { garage: builds }));
+const garageLazy = lazyTab(() => Promise.all([import('./ui/garagePanel'), loadGarage()]), ([m, builds]) => m.garagePanel(builds, { getSpec: () => ctx.spec, activate: activateGarageBuild, captureTune: captureGarageTune }));
+const simLazy = lazyTab(() => import('./ui/settingsPanel'), (m) => m.settingsPanel(ctx.sim, ctx.view, applySim, applyView, {
+  video: () => ctx.build.info.components.video,
+  effectiveLatencyMs: () => (ctx.fpv as { effectiveLatencyMs?: number }).effectiveLatencyMs,
+}, () => ctx.sim));
 const researchLazy = lazyTab(() => import('./ui/researchPanel'), (m) => m.researchPanel({ ctx, api: apiHost, bridge, fly: () => gameMenu.resume() }));
 const trainingLazy = lazyTab(() => import('./ui/trainingPanel'), (m) => m.trainingPanel({ ctx, api: apiHost, fly: () => { toggleDrill(ctx, false); gameMenu.resume(); } }));
 const controllerTab = controllerLazy.render, bfTab = bfLazy.render, builderTab = builderLazy.render;
@@ -458,24 +625,26 @@ const gameMenu = new GameMenu({
   fwStatus: () => ctx.fwStatus,
   fwName: () => fwName,
   settingsTabs: [
-    { id: 'sim', label: 'Simulation', icon: 'sliders', render: () => settingsPanel(ctx.sim, ctx.view, applySim, applyView, {
-      video: () => ctx.build.info.components.video,
-      effectiveLatencyMs: () => (ctx.fpv as { effectiveLatencyMs?: number }).effectiveLatencyMs,
-    }, () => ctx.sim) },
+    { id: 'sim', label: 'Simulation', icon: 'sliders', render: simLazy.render },
     { id: 'controller', label: 'Controller', icon: 'gamepad', render: controllerTab },
     { id: 'bf', label: 'Betaflight', icon: 'cpu', render: bfTab },
     { id: 'builder', label: 'Drone builder', icon: 'wrench', render: builderTab },
+    { id: 'garage', label: 'Garage', icon: 'drone', render: garageLazy.render },
     { id: 'mp', label: 'Multiplayer', icon: 'users', render: () => multiplayerPanel(ctx.mp, joinRoom) },
     { id: 'blackbox', label: 'Blackbox', icon: 'database', render: blackboxPanel },
     { id: 'training', label: 'Training', icon: 'target', render: trainingLazy.render },
     { id: 'research', label: 'Research', icon: 'activity', render: researchLazy.render },
   ],
-  startFlight, joinRoom,
+  startFlight, joinRoom, startFlightLesson, startWeekly, loadTrials,
+  freestyleResult: () => ctx.freestyle?.result ?? null,
   // menu buttons must not arm / switch modes / respawn; the editor keeps the sim paused when the menu closes into it
   onOpenChange: (open) => holdSim(open || !!ctx.editor),
   board: ctx.lb,
   track: () => ({ map: ctx.map.id, course: courseOf(ctx.map), cls: droneClass(ctx.spec) }),
-  lastLap: () => { const l = ctx.replays.last; return l ? { lapMs: l.lap.meta.lapMs, replay: l.replay } : null; },
+  lastLap: () => { const l = ctx.replays.last; return l ? { lapMs: l.lap.meta.lapMs, replay: l.replay, comparison: l.lap.comparison } : null; },
+  raceLap,
+  ghostName: () => ctx.race.ghost?.source.name ?? null,
+  clearGhost: () => selectRaceGhost(ctx, null),
   // the replay player (and its scene swap) load the first time a replay is opened
   watch: async (bytes, label, ui) => (await import('./ui/replay/player')).openPlayer(ctx, bytes, label, ui),
   shots,
@@ -486,7 +655,22 @@ appEl.append(gameMenu.root);
 const userMaps = installUserMaps({ ctx, applySim: (s) => applySim(s), applyRoomMap, selected: (id) => gameMenu.pickMap(id) });
 
 // ---------------------------------------------------------------------------------------------
-startFrameLoop(ctx, { backdrop: () => gameMenu.backdrop, dimmed: () => gameMenu.dimmed, afterFrame: () => { hudCtl.update(); shots.afterFrame(); } });
+ctx.mp.listen(syncRoomHeat);
+startFrameLoop(ctx, {
+  backdrop: () => gameMenu.backdrop,
+  dimmed: () => gameMenu.dimmed,
+  openRoomMenu: () => gameMenu.toggle(),
+  afterFrame: () => {
+    if (ctx.mp.heat || heatRules) syncRoomHeat();
+    const freestyle = ctx.freestyle;
+    if (!ctx.menuOpen && freestyle?.active) {
+      freestyle.pump(sh);
+      if (!freestyle.active) gameMenu.open('freestyleScore');
+    }
+    hudCtl.update();
+    shots.afterFrame();
+  },
+});
 initDvr(ctx); // V records the goggle feed (picture + sound) to a .webm
 
 // invite links: ?room=CODE joins that room on load

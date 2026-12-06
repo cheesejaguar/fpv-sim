@@ -16,6 +16,7 @@ import { buildDrone, PRESETS } from '../src/builder/derive';
 import { CLASS_IDS, PRESET_CLASS } from '../src/builder/droneClass';
 import { courseOf } from '../src/app/leaderboard';
 import { openingCentre } from '../src/maps/gates';
+import { FREESTYLE_COURSE } from '../src/maps/library';
 import { loadMapPackage, PackageSource } from '../src/maps/mapFormat';
 import { MAP_LIST, MAPS } from '../src/maps/maps';
 import { GateDef, MapDef, withCourse } from '../src/maps/world';
@@ -153,11 +154,16 @@ async function builtInMaps(): Promise<MapDef[]> {
 describe('tracks match the maps', async () => {
   const maps = await builtInMaps();
   const courses = (m: MapDef) => m.courses ?? [];
+  const rankedRuns = (m: MapDef): Map<string, GateDef[]> => {
+    const runs = new Map(courses(m).filter((c) => c.id !== FREESTYLE_COURSE).map((c) => [`${m.id}:${c.id}`, c.gates]));
+    const defaultCourse = courseOf(m);
+    if (m.gates.length && defaultCourse !== FREESTYLE_COURSE) runs.set(defaultCourse ? `${m.id}:${defaultCourse}` : m.id, m.gates);
+    return runs;
+  };
 
-  test('every built-in map with gates (and every course) has a board, with the right gates and length', () => {
+  test('every timed built-in course has a board with the right gates and length', () => {
     for (const m of maps) {
-      const runs: [string, GateDef[]][] = courses(m).length ? courses(m).map((c) => [`${m.id}:${c.id}`, c.gates]) : m.gates.length ? [[m.id, m.gates]] : [];
-      for (const [key, gates] of runs) {
+      for (const [key, gates] of rankedRuns(m)) {
         expect(TRACKS[key], key).toBeDefined();
         expect(TRACKS[key].gates, key).toBe(gates.length);
         expect(Math.abs(TRACKS[key].pathM - pathM(gates)), key).toBeLessThan(0.5);
@@ -165,13 +171,13 @@ describe('tracks match the maps', async () => {
     }
   });
 
-  test('the course a map flies (default, or picked in Simulation → Course) is a board', () => {
+  test('the selected course resolves to its timed board or to freestyle scoring', () => {
     for (const m of maps) {
       if (m.gates.length) { const c = courseOf(m); expect(TRACKS[c ? `${m.id}:${c}` : m.id], m.id).toBeDefined(); }
       for (const c of courses(m)) {
         const flown = withCourse(m, c.id);
         expect(courseOf(flown), `${m.id}:${c.id}`).toBe(c.gates === m.gates ? courses(m).find((x) => x.gates === m.gates)!.id : c.id);
-        expect(TRACKS[`${m.id}:${courseOf(flown)}`], `${m.id}:${c.id}`).toBeDefined();
+        expect(hasTrack(m.id, courseOf(flown)), `${m.id}:${c.id}`).toBe(c.id !== FREESTYLE_COURSE);
       }
     }
   });
@@ -179,8 +185,7 @@ describe('tracks match the maps', async () => {
   test('the relay’s gate table (trackGates.ts) is each track’s gates (node scripts/build-track-gates.mjs)', () => {
     expect(Object.keys(TRACK_GATES).sort()).toEqual(Object.keys(TRACKS).sort());
     for (const m of maps) {
-      const runs: [string, GateDef[]][] = courses(m).length ? courses(m).map((c) => [`${m.id}:${c.id}`, c.gates]) : m.gates.length ? [[m.id, m.gates]] : [];
-      for (const [key, gates] of runs) {
+      for (const [key, gates] of rankedRuns(m)) {
         const t = TRACK_GATES[key];
         expect(t?.length, key).toBe(gates.length);
         gates.forEach((g, i) => {

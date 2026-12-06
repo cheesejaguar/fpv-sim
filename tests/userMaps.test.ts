@@ -4,12 +4,12 @@
 import { beforeAll, describe, expect, test, vi } from 'vitest';
 import { hasTrack } from '../server/src/leaderboardCore';
 import { base32, checkPackage, MAX_UPLOAD_BYTES, packageId, unzipPackage, verifyPackage } from '../server/src/mapPackage';
-import { DAILY_UPLOADS, MapIndexCore, REPORT_HIDE } from '../server/src/mapStore';
+import { DAILY_UPLOADS, MapIndexCore, PAGE, REPORT_HIDE } from '../server/src/mapStore';
 import { ZipWriter } from '../src/app/datasetFiles';
 import { onBoard } from '../src/app/leaderboard';
 import { MapFormatError } from '../src/maps/mapDoc';
 import { isLocalMapId, isUserMapId, MAP_ID_RE } from '../src/net/protocol';
-import { downloadUserPackage, parseMapRef, parseSummary, setFetch, zipPackage } from '../src/net/userMaps';
+import { downloadUserPackage, listUserMaps, loadMapFavorites, parseMapRef, parseSummary, saveMapFavorites, setFetch, zipPackage } from '../src/net/userMaps';
 
 const enc = new TextEncoder();
 const mapJson = (meta: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => JSON.stringify({
@@ -127,6 +127,33 @@ describe('package checks', () => {
     expect(parseSummary({ id: 'field', name: 'x', author: 'y' })).toBeNull();
     expect(parseSummary({ id: 'u-abcdefghijklmnopqrst', name: '', author: 'y' })).toBeNull();
   });
+
+  test('the mode filter still works with a relay that ignores it', async () => {
+    vi.stubGlobal('location', new URL('https://fpv-sim-gamma.vercel.app/'));
+    setFetch(async (url) => {
+      expect(new URL(url).searchParams.get('mode')).toBe('race');
+      return Response.json({ maps: [
+        { id: 'u-aaaaaaaaaaaaaaaaaaaa', name: 'Race', author: 'Pilot', courses: [{ id: '', name: 'Main', gates: 3 }] },
+        { id: 'u-bbbbbbbbbbbbbbbbbbbb', name: 'Gaps', author: 'Pilot', courses: [{ id: 'freestyle', name: 'Openings', gates: 4 }] },
+      ], next: '24' });
+    });
+    try {
+      const r = await listUserMaps({ sort: 'new', mode: 'race' });
+      expect(r.maps).toMatchObject([{ name: 'Race', courses: [{ id: '', name: 'Main', gates: 3 }] }]);
+      expect(r.next).toBe('24');
+    } finally { setFetch(null); vi.unstubAllGlobals(); }
+  });
+
+  test('favorites restore bundled maps and relay summaries without the network', () => {
+    const items = new Map<string, string>();
+    vi.stubGlobal('localStorage', { getItem: (key: string) => items.get(key), setItem: (key: string, value: string) => items.set(key, value) });
+    const id = 'u-aaaaaaaaaaaaaaaaaaaa';
+    const summary = parseSummary({ id, name: 'Hangar', author: 'Pilot', tags: ['whoop'] })!;
+    try {
+      saveMapFavorites([{ id: 'switchback-garage' }, { id, summary }, { id: 'u-bbbbbbbbbbbbbbbbbbbb', summary }]);
+      expect(loadMapFavorites()).toEqual([{ id: 'switchback-garage' }, { id, summary }]);
+    } finally { vi.unstubAllGlobals(); }
+  });
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -176,6 +203,32 @@ describe.skipIf(!sqlite)('MapIndex', () => {
     expect(core.admit('u-cccccccccccccccccccc', 'other', 'net2', true, 1)).toMatchObject({ state: 'exists', map: { listed: false } });
     expect(core.admit('u-cccccccccccccccccccc', 'o', 'net2', true, 1)).toMatchObject({ state: 'exists', map: { listed: true } });
   });
+
+  test('filters types before pagination and recognizes tags on older packages', () => {
+    const core = new MapIndexCore(sqlStorage().sql);
+    const race = 'u-aaaaaaaaaaaaaaaaaaaa', gaps = 'u-bbbbbbbbbbbbbbbbbbbb', whoop = 'u-cccccccccccccccccccc';
+    core.insert(rec(race, { name: 'Garage', courses: [{ id: '', name: 'Main', gates: 3 }] }));
+    core.insert(rec(gaps, { name: 'Hangar', courses: [{ id: 'freestyle', name: 'Openings', gates: 4 }] }));
+    core.insert(rec(whoop, { tags: ['whoop'] }));
+    for (let i = 0; i < PAGE + 1; i++) core.insert(rec(`u-${'d'.repeat(19)}${'abcdefghijklmnopqrstuvwxyz'[i]}`, { tags: ['raceway'], created: 10 + i }));
+    expect(core.list('new', 0, '', 'race').maps.map((m) => m.id)).toEqual([race]);
+    expect(core.list('popular', 0, 'gar', 'race').maps.map((m) => m.id)).toEqual([race]);
+    expect(core.list('new', 0, '', 'freestyle').maps.map((m) => m.id)).toEqual([gaps]);
+    expect(core.list('new', 0, '', 'whoop').maps.map((m) => m.id)).toEqual([whoop]);
+  });
+
+  test('migration keeps older records and fills their course details on re-publish', () => {
+    const { db, sql } = sqlStorage();
+    const id = 'u-aaaaaaaaaaaaaaaaaaaa';
+    new MapIndexCore(sql).insert(rec(id, { tags: ['race'] }));
+    db.exec('ALTER TABLE maps DROP COLUMN courses');
+    const upgraded = new MapIndexCore(sql);
+    expect(upgraded.get(id)?.courses).toBeUndefined();
+    expect(upgraded.list('new', 0, '', 'race').maps.map((m) => m.id)).toEqual([id]);
+    const courses = [{ id: '', name: 'Main', gates: 3 }];
+    expect(upgraded.admit(id, 'o', 'n', true, 100, courses)).toMatchObject({ state: 'exists', map: { id, courses } });
+    expect(upgraded.get(id)?.courses).toEqual(courses);
+  });
 });
 
 describe.skipIf(!sqlite)('Worker /maps', () => {
@@ -211,7 +264,7 @@ describe.skipIf(!sqlite)('Worker /maps', () => {
     expect([again.status, (await again.json()).id]).toEqual([200, id]);
     expect(e.db.prepare('SELECT COUNT(*) AS n FROM maps').get().n).toBe(1);
     const meta = await (await req(e.env, `/maps/${id}`)).json();
-    expect(meta).toMatchObject({ id, name: 'Test Map', author: 'Tester', license: 'CC0-1.0', status: 'ok', preview: true });
+    expect(meta).toMatchObject({ id, name: 'Test Map', author: 'Tester', license: 'CC0-1.0', status: 'ok', preview: true, courses: [{ id: '', gates: 1 }] });
     expect(meta.files.map((f: any) => f.path)).toEqual(['ATTRIBUTION.md', 'map.json', 'preview.png']);
     expect(JSON.stringify(meta)).not.toMatch(/owner|net|203\.0\.113/);
     const dl = await req(e.env, `/maps/${id}/package.zip`);
@@ -221,8 +274,9 @@ describe.skipIf(!sqlite)('Worker /maps', () => {
     expect(dl.headers.get('Content-Disposition')).toMatch(/attachment/);
     expect(new Uint8Array(await dl.arrayBuffer())).toEqual(zip);
     expect((await req(e.env, `/maps/${id}/preview`)).headers.get('Content-Type')).toBe('image/png');
-    const list = await (await req(e.env, '/maps?sort=popular')).json();
+    const list = await (await req(e.env, '/maps?sort=popular&mode=race')).json();
     expect(list.maps.map((m: any) => [m.id, m.downloads])).toEqual([[id, 1]]);
+    expect((await (await req(e.env, '/maps?mode=whoop')).json()).maps).toEqual([]);
     expect((await req(e.env, '/maps/u-zzzzzzzzzzzzzzzzzzzz')).status).toBe(404);
     expect((await req(e.env, '/maps/u-zzzzzzzzzzzzzzzzzzzz/package.zip')).status).toBe(404);
     const pre = await req(e.env, '/maps', { method: 'OPTIONS' });

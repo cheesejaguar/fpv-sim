@@ -8,26 +8,50 @@ import { KEYS, load, save, validClientId } from '../app/persist';
 import { ZipWriter } from '../app/datasetFiles';
 import { checkPackage, MAX_UPLOAD_BYTES, packageId, verifyPackage } from '../../server/src/mapPackage';
 import { cleanDisplayName } from '../../server/src/sanitize';
-import type { MapMeta } from '../maps/mapDoc';
+import { BUDGETS, type MapDocV1, type MapMeta } from '../maps/mapDoc';
+import { describeCourses, matchesMapFilter, type CourseSummary, type MapFilter } from '../maps/library';
 import { MapFormatError } from '../maps/mapError';
 import { PackageInfo, registerPackage } from '../maps/localMaps';
 import { hasMap, MAP_LIST } from '../maps/maps';
 import { IdbKv, KvStore, MemoryKv } from '../worker/kv';
 import { multiplayerUrl } from './config';
-import { isUserMapId } from './protocol';
+import { isUserMapId, MAP_ID_RE } from './protocol';
 
 export { isUserMapId };
 export type UserMapStatus = 'ok' | 'hidden' | 'removed';
 /** A user map as the relay lists it (every field checked: a pilot can point the sim at any relay). */
-export interface UserMapSummary {
-  id: string; name: string; author: string; license: string; version: string; description: string; tags: string[];
-  size: number; created: number; downloads: number; listed: boolean; status: UserMapStatus; preview: boolean;
+interface UserMapDetails { description: string; tags: string[]; courses?: CourseSummary[]; preview: boolean }
+export interface UserMapSummary extends UserMapDetails {
+  id: string; name: string; author: string; license: string; version: string;
+  size: number; created: number; downloads: number; listed: boolean; status: UserMapStatus;
 }
 /** A user map in this browser's cache. */
-export interface CachedUserMap { id: string; name: string; author: string; license: string; size: number; at: number }
+export interface CachedUserMap extends Partial<UserMapDetails> { id: string; name: string; author: string; license: string; size: number; at: number }
+type UserPackageInfo = PackageInfo & UserMapDetails;
 
 const MAX_CACHED = 30;
 const fin = (v: unknown, lo: number, hi: number) => (typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi ? v : 0);
+
+function parseCourses(raw: unknown): CourseSummary[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const courses = new Map<string, CourseSummary>();
+  for (const c of raw.slice(0, BUDGETS.courses + 1)) {
+    if (!c || typeof c.id !== 'string' || !/^[a-z0-9_-]{0,32}$/.test(c.id) || !Number.isInteger(c.gates)) continue;
+    const gates = fin(c.gates, 1, BUDGETS.gates);
+    if (!gates || courses.has(c.id)) continue;
+    const name = cleanDisplayName(c.name, 64) || c.id || 'Default course';
+    const spawn = cleanDisplayName(c.spawn, 64);
+    courses.set(c.id, { id: c.id, name, gates, ...(spawn && { spawn }) });
+  }
+  return [...courses.values()];
+}
+
+function mapDetails(doc: MapDocV1): UserMapDetails {
+  return {
+    description: cleanDisplayName(doc.meta.description, 600), tags: doc.meta.tags ?? [],
+    courses: parseCourses(describeCourses(doc)), preview: !!doc.meta.preview,
+  };
+}
 
 export function parseSummary(x: any): UserMapSummary | null {
   if (!x || typeof x !== 'object' || !isUserMapId(x.id)) return null;
@@ -39,9 +63,30 @@ export function parseSummary(x: any): UserMapSummary | null {
     version: typeof x.version === 'string' && /^\d+\.\d+\.\d+$/.test(x.version) ? x.version : '',
     description: cleanDisplayName(x.description, 600),
     tags: Array.isArray(x.tags) ? x.tags.filter((t: unknown): t is string => typeof t === 'string' && /^[a-z0-9-]{1,24}$/.test(t)).slice(0, 8) : [],
+    courses: parseCourses(x.courses),
     size: fin(x.size, 0, 1 << 30), created: fin(x.created, 0, 1e14), downloads: fin(x.downloads, 0, 1e12),
     listed: x.listed === true, status: x.status === 'hidden' || x.status === 'removed' ? x.status : 'ok', preview: x.preview === true,
   };
+}
+
+export interface MapFavorite { id: string; summary?: UserMapSummary }
+const FAVORITES_KEY = 'fpv-map-favorites';
+
+export function loadMapFavorites(): MapFavorite[] {
+  return load(FAVORITES_KEY, (raw) => {
+    if (!Array.isArray(raw)) return [];
+    const favorites = new Map<string, MapFavorite>();
+    for (const item of raw.slice(0, 100)) {
+      if (!item || typeof item.id !== 'string' || !MAP_ID_RE.test(item.id)) continue;
+      const summary = parseSummary(item.summary);
+      if (!isUserMapId(item.id) || summary?.id === item.id) favorites.set(item.id, { id: item.id, summary: summary ?? undefined });
+    }
+    return [...favorites.values()];
+  });
+}
+
+export function saveMapFavorites(favorites: MapFavorite[]): void {
+  save(FAVORITES_KEY, favorites.slice(0, 100));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -72,13 +117,15 @@ async function call(path: string, init: RequestInit = {}, timeoutMs = 10000): Pr
 const jsonOf = async (r: Response): Promise<any> => { try { return await r.json(); } catch { return null; } };
 const errorText = (status: number, j: any) => (typeof j?.error === 'string' ? j.error.slice(0, 200) : `the server answered ${status}`);
 
-export async function listUserMaps(o: { sort: 'new' | 'popular'; cursor?: string | null; q?: string }): Promise<{ maps: UserMapSummary[]; next: string | null; error: string | null }> {
+export async function listUserMaps(o: { sort: 'new' | 'popular'; cursor?: string | null; q?: string; mode?: MapFilter }): Promise<{ maps: UserMapSummary[]; next: string | null; error: string | null }> {
   const qs = new URLSearchParams({ sort: o.sort, ...(o.cursor ? { cursor: o.cursor } : {}), ...(o.q ? { q: o.q.slice(0, 64) } : {}) });
+  if (o.mode) qs.set('mode', o.mode);
   const r = await call(`/maps?${qs}`);
   if ('error' in r) return { maps: [], next: null, error: r.error };
   const j = await jsonOf(r.res);
   if (r.status !== 200) return { maps: [], next: null, error: errorText(r.status, j) };
-  const maps = Array.isArray(j?.maps) ? (j.maps as unknown[]).slice(0, 100).map(parseSummary).filter((m): m is UserMapSummary => !!m) : [];
+  const maps = Array.isArray(j?.maps) ? (j.maps as unknown[]).slice(0, 100).map(parseSummary).filter((m): m is UserMapSummary =>
+    !!m && m.status === 'ok' && (!o.mode || matchesMapFilter(m, o.mode))) : [];
   return { maps, next: typeof j?.next === 'string' && /^\d{1,6}$/.test(j.next) ? j.next : null, error: null };
 }
 
@@ -163,15 +210,22 @@ const store = () => (kv ??= typeof indexedDB !== 'undefined' ? new IdbKv(indexed
 /** Tests: replace the cache. */
 export function setStore(s: KvStore | null) { kv = s; }
 
-const validIndex = (raw: unknown): CachedUserMap[] => (Array.isArray(raw) ? raw.filter((x): x is CachedUserMap =>
-  !!x && typeof x === 'object' && isUserMapId(x.id) && typeof x.name === 'string' && typeof x.author === 'string' && typeof x.license === 'string' && Number.isFinite(x.size) && Number.isFinite(x.at)) : []);
+function validIndex(raw: unknown): CachedUserMap[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((x) => {
+    const m = parseSummary(x);
+    return m && Number.isFinite(x.at) ? [{ id: m.id, name: m.name, author: m.author, license: m.license, size: m.size, at: x.at,
+      description: m.description, tags: m.tags, courses: m.courses, preview: m.preview }] : [];
+  });
+}
 
 export async function cachedUserMaps(): Promise<CachedUserMap[]> { return validIndex(await store().get('index')).sort((a, b) => b.at - a.at); }
 
-async function cachePut(id: string, zip: Uint8Array, info: PackageInfo): Promise<void> {
+async function cachePut(id: string, zip: Uint8Array, info: UserPackageInfo): Promise<void> {
   const s = store();
   let list = (await cachedUserMaps()).filter((m) => m.id !== id);
-  list.unshift({ id, name: info.name, author: info.author, license: info.license, size: zip.length, at: Date.now() });
+  const { name, author, license, description, tags, courses, preview } = info;
+  list.unshift({ id, name, author, license, description, tags, courses, preview, size: zip.length, at: Date.now() });
   const drop = list.slice(MAX_CACHED);
   list = list.slice(0, MAX_CACHED);
   if (!(await s.set(`pkg:${id}`, zip))) return;
@@ -188,8 +242,8 @@ export async function removeCachedUserMap(id: string): Promise<void> {
 // ---------------------------------------------------------------------------------------------
 // Registering a user map (as "u-…": the worker gets it through localMaps' listeners, see main.ts)
 
-const loading = new Map<string, Promise<{ id: string; info: PackageInfo }>>();
-const infos = new Map<string, PackageInfo>();
+const loading = new Map<string, Promise<{ id: string; info: UserPackageInfo }>>();
+const infos = new Map<string, UserPackageInfo>();
 
 /** The registered user map's names (after fetchUserMap), else what the registry has. */
 export function userMapLabel(id: string): PackageInfo | null {
@@ -203,7 +257,7 @@ export function userMapLabel(id: string): PackageInfo | null {
  * Make user map `id` flyable: from the cache, else downloaded; re-hashed against its id, validated
  * like a map from disk, cached and registered. Throws with a message for the pilot.
  */
-export function fetchUserMap(id: string): Promise<{ id: string; info: PackageInfo }> {
+export function fetchUserMap(id: string): Promise<{ id: string; info: UserPackageInfo }> {
   if (hasMap(id) && infos.has(id)) return Promise.resolve({ id, info: infos.get(id)! });
   let p = loading.get(id);
   if (!p) {
@@ -216,12 +270,13 @@ export function fetchUserMap(id: string): Promise<{ id: string; info: PackageInf
       if (!files || !zip) ({ zip, files } = await downloadUserPackage(id));
       const blobs = new Map<string, Blob>();
       for (const [path, b] of files) blobs.set(path, new Blob([b as Uint8Array<ArrayBuffer>]));
-      const r = await registerPackage(blobs, (doc) => ({ id, info: {
-        name: cleanDisplayName(doc.meta.name, 64) || 'Untitled user map', author: cleanDisplayName(doc.meta.author, 96) || 'unknown', license: doc.meta.license, user: true,
+      const { info } = await registerPackage(blobs, (doc) => ({ id, info: {
+        ...mapDetails(doc), name: cleanDisplayName(doc.meta.name, 64) || 'Untitled user map',
+        author: cleanDisplayName(doc.meta.author, 96) || 'unknown', license: doc.meta.license, user: true,
       } }));
-      infos.set(id, r.info);
-      await cachePut(id, zip, r.info); // (a cache hit moves to the front)
-      return { id, info: r.info };
+      infos.set(id, info);
+      await cachePut(id, zip, info); // (a cache hit moves to the front)
+      return { id, info };
     })().finally(() => loading.delete(id));
     loading.set(id, p);
   }
@@ -272,9 +327,7 @@ export async function publishPackage(files: Map<string, Blob>, opts: { listed: b
   if (j?.id !== id) throw new Error(`The server stored the map under another id (${String(j?.id).slice(0, 40)} instead of ${id}); it was not published as checked here.`);
   // keep our own copy: opening the link here needs no download
   try {
-    const blobs = new Map<string, Blob>();
-    for (const [p, b] of bytes) blobs.set(p, new Blob([b as Uint8Array<ArrayBuffer>]));
-    const info: PackageInfo = { name: checked.meta.name, author: checked.meta.author, license: checked.meta.license, user: true };
+    const info = { ...mapDetails(checked.doc), name: checked.meta.name, author: checked.meta.author, license: checked.meta.license, user: true };
     await cachePut(id, zip, info);
   } catch { /* the cache is a convenience */ }
   return { id, url: shareLink(id), existing: j.existing === true, listed: j.listed === true, warnings: [...checked.warnings] };

@@ -14,11 +14,12 @@ import type { RemoteQuads } from '../render/remoteQuads';
 import type { SceneBundle } from '../render/scene';
 import type { VideoLink } from '../render/videoLink';
 import type { Blackbox } from '../ui/blackbox';
-import type { ViewSettings } from '../ui/settingsPanel';
+import type { ViewSettings } from './viewSettings';
 import type { Shared, SimSettings, Telemetry, ToWorker } from '../worker/shared';
 import type { LapBoard } from './leaderboard';
 import type { DrillState, RaceState } from './race';
 import type { PracticeState } from './practice';
+import type { FreestyleRun } from './freestyle';
 import type { LapRecorder } from './replayRecorder';
 
 /**
@@ -105,6 +106,7 @@ export interface AppCtx {
   pilot: { x: number; y: number; z: number };
   race: RaceState;
   drill: DrillState;
+  freestyle?: FreestyleRun;
   /** personal bests + the global lap leaderboard */
   lb: LapBoard;
   /** records every timed lap for its replay */

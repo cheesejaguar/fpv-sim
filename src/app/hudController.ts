@@ -50,6 +50,9 @@ export class HudController {
   private lapNotice = el('div', { class: 'card notice status' }, this.lapTitle, this.lapText);
   private practiceTitle = el('b'); private practiceText = el('p');
   private practiceNotice = el('div', { class: 'card notice status' }, this.practiceTitle, this.practiceText);
+  private freestyleTitle = el('b');
+  private freestyleText = el('p');
+  private freestyleNotice = el('div', { class: 'card notice status' }, this.freestyleTitle, this.freestyleText);
   // a personal best that could go on the leaderboard: offered while disarmed, posted only on request
   private postTitle = el('b');
   private postText = el('p');
@@ -137,8 +140,8 @@ export class HudController {
 
   update() {
     const ctx = this.ctx, hud = this.hud, rec = ctx.rec, view = ctx.view, input = ctx.input, tel = ctx.tel;
-    hud.setVisible(!ctx.menuOpen);
-    if (ctx.menuOpen) return;
+    hud.setVisible(!ctx.menuOpen && !ctx.mp.spectating);
+    if (ctx.menuOpen || ctx.mp.spectating) return;
     const now = performance.now();
     const head = newestTime(ctx.sh);
     sampleRing(ctx.sh, head, rec);
@@ -168,6 +171,15 @@ export class HudController {
       if (this.practiceNotice.className !== cls) this.practiceNotice.className = cls;
       notices.push(this.practiceNotice);
     } else if (pn) ctx.practice.note = null;
+    const freestyle = ctx.freestyle;
+    if (freestyle?.active) {
+      this.noticeText(this.freestyleTitle, `Freestyle · ${Math.ceil(freestyle.remaining)} s · ${freestyle.points} pts`);
+      const trick = freestyle.lastTrick;
+      this.noticeText(this.freestyleText, freestyle.waiting ? 'Take off to start the clock.' :
+        trick && freestyle.combo > 0 ? `${trick.trick} +${trick.points} · ${freestyle.combo}× combo` :
+          freestyle.hasGaps ? 'Link clean rolls, flips, and marked gaps.' : 'Link clean rolls and flips.');
+      notices.push(this.freestyleNotice);
+    }
     const lap = ctx.lb.noteNow(now);
     if (lap) {
       this.noticeText(this.lapTitle, lap.kind === 'pb' ? `NEW PERSONAL BEST · ${formatLap(lap.lapMs)}` : `LAP NOT COUNTED · ${formatLap(lap.lapMs)}`);
@@ -208,7 +220,7 @@ export class HudController {
       if (ch[0] !== d[0] || ch[1] !== d[1] || ch[2] !== d[2] || ch[3] !== d[3]) { d[0] = ch[0]; d[1] = ch[1]; d[2] = ch[2]; d[3] = ch[3]; this.sticks.draw(ch); }
     } else { this.telOn = false; this.sticksDrawn.fill(NaN); hud.tel(null); hud.sticks(false); }
     hud.spectrum(this.spectrum.shown);
-    hud.race(raceInfo(ctx), updateDrill(ctx, head, armed) ?? ctx.trainingHud?.() ?? null, now);
+    hud.race(freestyle?.active ? null : raceInfo(ctx), updateDrill(ctx, head, armed) ?? ctx.trainingHud?.() ?? null, now);
     // crash banner; haptic thump + impact sound on a new crash, scaled by impact speed ("Impact 12.3 m/s")
     const crash = tel?.crash ?? null;
     if (crash && this.crashUpper?.src !== crash) this.crashUpper = { src: crash, up: crash.toUpperCase() };

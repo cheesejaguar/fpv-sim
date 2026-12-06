@@ -35,6 +35,7 @@ export interface LapOpts {
   /** m/s along the path (default half the class's vmax, slower on short tracks: a lap the board accepts) */
   speed?: number;
   rate?: number;
+  date?: number;
   /** move every split by this much (s): the path no longer passes the gates at their times */
   splitShift?: number;
   /** add this much to one sample's x (m) at the middle of the lap: a teleport */
@@ -88,7 +89,7 @@ export async function syntheticLap(track: string, cls = 'freestyle5', o: LapOpts
   o.modify?.(cols, ts);
   const [map, course = ''] = track.split(':');
   const header: ReplayHeader = {
-    v: REPLAY_VERSION, app: 'test', date: 1_700_000_000_000, map, course, cls, summary: CLASSES[cls].name, lapMs, splitsMs,
+    v: REPLAY_VERSION, app: 'test', date: o.date ?? 1_700_000_000_000, map, course, cls, summary: CLASSES[cls].name, lapMs, splitsMs,
     gates: shifted, rate, n, t0, spec: {}, timeScale: 1, physicsHz: 8000, cols: [...COLUMNS],
   };
   const replay = await encodeReplay({ header, columns: cols, osd: [] });

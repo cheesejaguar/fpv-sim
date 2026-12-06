@@ -288,6 +288,24 @@ describe('worker bridge', () => {
     terminate() { this.terminated = true; }
     say(m: FromWorker) { this.onmessage?.({ data: m } as MessageEvent<FromWorker>); }
   }
+  test('restores the last confirmed garage build when the worker stops during another switch', async () => {
+    const made: FakeWorker[] = [];
+    const bridge = new WorkerBridge(1, () => { const w = new FakeWorker(); made.push(w); return w as unknown as Worker; });
+    const sh = createShared();
+    const first = { ...DEFAULT_SPEC, name: 'First build' };
+    const second = { ...DEFAULT_SPEC, name: 'Second build' };
+    bridge.send({ type: 'init', sab: sh.sab, spec: DEFAULT_SPEC, settings: DEFAULT_SETTINGS });
+    const applied = bridge.garageApply(first, null);
+    const req = made[0].sent.at(-1) as Extract<ToWorker, { type: 'garageApply' }>;
+    made[0].say({ type: 'garageApplied', id: req.id, result: { ok: true, message: 'Loaded' } });
+    expect((await applied).ok).toBe(true);
+
+    const pending = bridge.garageApply(second, null);
+    made[0].say({ type: 'fatal', reason: 'boom' });
+    expect((await pending).ok).toBe(false);
+    expect(made[1].sent[0]).toMatchObject({ type: 'init', spec: first });
+  });
+
   test('restarts a dead worker once with the latest spec / settings / maps, then reports fatal', async () => {
     const made: FakeWorker[] = [];
     const bridge = new WorkerBridge(1, () => { const w = new FakeWorker(); made.push(w); return w as unknown as Worker; });

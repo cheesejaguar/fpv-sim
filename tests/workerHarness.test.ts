@@ -8,7 +8,7 @@
 import { existsSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, test, vi } from 'vitest';
-import { DEFAULT_SPEC } from '../src/builder/derive';
+import { DEFAULT_SPEC, PRESETS } from '../src/builder/derive';
 import { nodeFirmware, installNodeHost } from '../src/headless/node';
 import { replayRun } from '../src/headless/replay';
 import { decodeRun } from '../src/worker/runLog';
@@ -62,7 +62,8 @@ async function session(script: (t: number, rc: Float32Array) => ToWorker | void,
       if (msg) {
         const n0 = msgs.length;
         onmessage({ data: msg });
-        const want = msg.type === 'runStart' ? 'runState' : msg.type === 'runStop' ? 'run' : null;
+        const want = msg.type === 'runStart' ? 'runState' : msg.type === 'runStop' ? 'run'
+          : msg.type === 'garageApply' ? 'garageApplied' : msg.type === 'cliBatch' ? 'cliBatchDone' : null;
         let w = 0;
         if (want) while (!msgs.slice(n0).some((m) => m.type === want)) { if (++w > 200000) throw new Error(`no ${want}`); await new Promise((r) => setTimeout(r, 0)); }
         drain(); marks.push(recs.length);
@@ -108,6 +109,37 @@ function runFlight(t: number, rc: Float32Array): ToWorker | void {
 }
 
 describe.skipIf(!have)('simulation worker in Node (fake clock)', () => {
+  test('garage applies and backs up a tune, rejects armed switches, rolls back rejected lines, and resets a tuneless build', async () => {
+    const whoop = PRESETS[5], race = PRESETS[1];
+    const commands: ToWorker[] = [
+      { type: 'garageApply', id: 1, spec: whoop, tune: 'set craft_name = GARAGE_A\nset p_roll = 82' },
+      { type: 'garageApply', id: 2, spec: race, tune: null },
+      { type: 'garageApply', id: 3, spec: race, tune: 'set craft_name = GARAGE_B\nset not_a_betaflight_var = 1' },
+      { type: 'cliBatch', id: 4, lines: ['get craft_name', 'get p_roll', 'get bat_capacity'] },
+      { type: 'garageApply', id: 5, spec: race, tune: null },
+      { type: 'cliBatch', id: 6, lines: ['get craft_name', 'get p_roll', 'get bat_capacity'] },
+    ];
+    let phase = 0;
+    const { msgs } = await session((_, rc) => {
+      rc[4] = phase === 1 ? 1900 : 1000;
+      return commands[phase++];
+    }, 0.04);
+    const results = msgs.filter((m) => m.type === 'garageApplied');
+    expect(results.map((m) => m.result.ok), JSON.stringify(results)).toEqual([true, false, false, true]);
+    expect(results[0].result.backup?.text).toContain('set craft_name = FPVSIM');
+    expect(results[1].result.message).toMatch(/disarm/i);
+    expect(results[2].result.message).toContain('not_a_betaflight_var');
+    expect(results[3].result.backup?.text).toContain('set craft_name = GARAGE_A');
+    expect(msgs.filter((m) => m.type === 'built')).toHaveLength(3);
+    const reads = msgs.filter((m) => m.type === 'cliBatchDone');
+    expect(reads[0].output).toMatch(/craft_name = GARAGE_A/);
+    expect(reads[0].output).toMatch(/p_roll = 82/);
+    expect(reads[0].output).toMatch(/bat_capacity = 300/);
+    expect(reads[1].output).toMatch(/craft_name = FPVSIM/);
+    expect(reads[1].output).not.toMatch(/p_roll = 82/);
+    expect(reads[1].output).toMatch(/bat_capacity = 1500/);
+  }, 30000);
+
   test('a reproducible run recorded live re-simulates headless to the same state, millisecond by millisecond', async () => {
     phase = 0;
     const live = await session(runFlight, 8.4);

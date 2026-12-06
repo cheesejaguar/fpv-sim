@@ -16,7 +16,8 @@
         "long-range",
         "coast",
         "real-world"
-      ]
+      ],
+      "courses": []
     },
     {
       "id": "quarry-loop",
@@ -28,6 +29,41 @@
       "tags": [
         "race",
         "example"
+      ],
+      "courses": [
+        {
+          "id": "",
+          "name": "Default course",
+          "gates": 8
+        }
+      ]
+    },
+    {
+      "id": "switchback-garage",
+      "name": "Switchback Garage",
+      "author": "fpv-sim contributors",
+      "license": "CC0-1.0",
+      "version": "1.0.0",
+      "description": "Three levels in a compact parking garage. Race up both ramps, cross the rooftop and dive back to the start. Cyan markers lead through Ramp Run and Under Deck. Amber markers frame Roof Drop and the Mid-Deck Exit. The open shaft runs through both suspended decks.",
+      "preview": "maps/community/switchback-garage/preview.jpg",
+      "tags": [
+        "race",
+        "freestyle",
+        "whoop",
+        "garage"
+      ],
+      "courses": [
+        {
+          "id": "",
+          "name": "Default course",
+          "gates": 11
+        },
+        {
+          "id": "freestyle",
+          "name": "Ramp Run and Roof Drop",
+          "gates": 4,
+          "spawn": "Rooftop pad"
+        }
       ]
     }
   ]

@@ -6,6 +6,7 @@
 // waiting to be encoded) needs is kept, so flying without gates holds a few seconds at most.
 import { MAX_REPLAY_BYTES, COLUMNS, continuousQuats, encodeReplay, GatePass, OSD_CELLS, OSD_STRIDE, OsdFrame, REPLAY_VERSION, ReplayHeader } from '../../server/src/replayFormat';
 import { newestTime, R, REC, RING_N, RING_DT, sampleRing, Shared } from '../worker/shared';
+import type { LapComparison } from './raceGhost';
 
 /** Samples per second. 100 Hz: a 60 s lap is ~40-60 KB; the player interpolates between samples. */
 export const RATE = 100;
@@ -29,7 +30,7 @@ const COL_SRC = Int32Array.from(COLUMNS, (c) => SRC[c.id] ?? -1);
 /** What the header needs besides the samples (filled in by race.ts from the lap and the session). */
 export type LapMeta = Omit<ReplayHeader, 'v' | 'rate' | 'n' | 't0' | 'cols' | 'osd' | 'gates'>;
 /** A completed lap: sim time of its start through gate 0, gate passes (lap time, s) from the start to the finish. */
-export interface LapDone { start: number; gates: GatePass[]; meta: LapMeta }
+export interface LapDone { start: number; gates: GatePass[]; meta: LapMeta; comparison?: LapComparison }
 
 interface Pending { lap: LapDone; end: number; wall: number; done: (b: Uint8Array | null) => void }
 

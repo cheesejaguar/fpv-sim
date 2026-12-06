@@ -46,7 +46,7 @@ async function errorsOf(src: PackageSource, opts = { strict: true }): Promise<st
 }
 
 describe('schema and loader agree', () => {
-  test.each(['maps/community/quarry-loop/map.json', 'maps/bando/map.json'])('%s is valid', (f) => {
+  test.each(['maps/community/quarry-loop/map.json', 'maps/community/switchback-garage/map.json', 'maps/bando/map.json'])('%s is valid', (f) => {
     const doc = JSON.parse(readFileSync(pub(f), 'utf8'));
     expect(schemaCheck(doc), JSON.stringify(schemaCheck.errors)).toBe(true);
     expect(() => validateMapDoc(doc)).not.toThrow();
@@ -273,8 +273,8 @@ describe('community index', () => {
     mkdirSync(join(dir, 'empty'));
     const { index, problems } = buildIndex(dir);
     expect(index.maps).toEqual([
-      { id: 'a-map', name: 'A', author: 'Y', license: 'CC0-1.0', version: '0.1.0' },
-      { id: 'b-map', name: 'B', author: 'X', license: 'MIT', version: '1.0.0', preview: 'maps/community/b-map/p.jpg' },
+      { id: 'a-map', name: 'A', author: 'Y', license: 'CC0-1.0', version: '0.1.0', courses: [] },
+      { id: 'b-map', name: 'B', author: 'X', license: 'MIT', version: '1.0.0', preview: 'maps/community/b-map/p.jpg', courses: [] },
     ]);
     expect(problems).toEqual(['empty/: no map.json', 'wrong/map.json: meta.id "other" must equal the folder name']);
   });

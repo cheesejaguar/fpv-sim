@@ -2,15 +2,22 @@
 // Betaflight quick start guide and the in-flight pause menu. Designed with the UI UX Pro Max design
 // system (see theme.css); fully usable with a controller, keyboard or mouse (nav.ts).
 import './theme.css';
-import type { LapBoard } from '../../app/leaderboard';
+import { defaultInitials, type LapBoard } from '../../app/leaderboard';
+import { splitDelta, splitName, type LapComparison, type RaceLapSource } from '../../app/raceGhost';
+import type { FreestyleResult } from '../../app/freestyle';
+import type { WeeklyTrials } from '../../app/weekly';
+import type { WeeklyEvent } from '../../../server/src/weeklyCore';
+import type { FlightLesson } from '../../training/flightSchool';
 import { KEYS, load, parseSpec, save, validNewGame } from '../../app/persist';
 import { DroneBuild, DroneSpec, PRESETS } from '../../builder/derive';
 import type { InputManager } from '../../input/gamepad';
 import { MAP_LIST, MAPS, preloadMap } from '../../maps/maps';
+import { FREESTYLE_COURSE } from '../../maps/library';
 import { parseReplayLink, replayUrl, withoutReplayLink } from '../../app/replayLink';
 import { fetchEntry, fetchReplay, formatLap } from '../../net/leaderboard';
 import { fetchRooms, RoomListing } from '../../net/lobby';
 import { MultiplayerClient, randomRoomCode } from '../../net/multiplayer';
+import type { RoomRole } from '../../net/multiplayer';
 import { isLocalMapId, isUserMapId } from '../../net/protocol';
 import type { PbShots } from '../../share/capture';
 import type { ShareTarget } from '../../share/sheet';
@@ -20,7 +27,8 @@ import { loadPilot, savePilot } from '../multiplayerPanel';
 import { APP_COMMIT, APP_VERSION, bugReportUrl, commitUrl, gpuRenderer, REPO_URL, versionLabel } from './about';
 import { cachedStats, DroneStats, droneStats } from './droneStats';
 import { USER_BADGE, userMapsBlock } from '../userMaps/entry';
-import { CHAPTERS, GuideAction, guideDone, markDone } from './guide';
+import type { GuideAction } from './guide';
+import { GUIDE_CHAPTERS, guideDone, markDone } from './guideProgress';
 import { icon, IconName, logo } from './icons';
 import type { InitialsScreen } from './leaderboard';
 import { focusEl, focusables, MenuNav, NavOverlay } from './nav';
@@ -34,8 +42,8 @@ type ShareModule = typeof import('../../share/sheet');
 let shareModule: Promise<ShareModule> | undefined;
 const loadShare = () => (shareModule ??= import('../../share/sheet').catch((e) => { shareModule = undefined; throw e; }));
 
-export type GameMode = 'free' | 'race' | 'drill';
-type Screen = 'title' | 'pause' | 'new' | 'browser' | 'settings' | 'guide' | 'about' | 'leaderboard' | 'initials' | 'share' | 'build';
+export type GameMode = 'free' | 'race' | 'drill' | 'freestyle';
+type Screen = 'title' | 'pause' | 'new' | 'browser' | 'settings' | 'guide' | 'about' | 'leaderboard' | 'initials' | 'share' | 'build' | 'flightSchool' | 'weekly' | 'freestyleScore';
 type JoinFrom = 'host' | 'code' | 'browser';
 
 export interface SettingsTab { id: string; label: string; icon: IconName; render: () => HTMLElement }
@@ -53,15 +61,23 @@ export interface MenuHost {
   fwName(): string;
   settingsTabs: SettingsTab[];
   /** Respawn with a fresh battery and start the chosen mode. */
-  startFlight(mode: GameMode): void;
-  joinRoom(code: string, room?: { name: string; public: boolean }): void;
+  startFlight(mode: GameMode, restart?: boolean): void;
+  startFlightLesson(lesson: FlightLesson): Promise<void>;
+  startWeekly(event: WeeklyEvent, stillCurrent: () => boolean): Promise<void>;
+  loadTrials(): Promise<WeeklyTrials>;
+  freestyleResult(): FreestyleResult | null;
+  joinRoom(code: string, room?: { name: string; public: boolean }, role?: RoomRole): void;
   onOpenChange(open: boolean): void;
   /** personal bests + the global leaderboard */
   board: LapBoard;
   /** the track and drone class flown now (the leaderboard opens on it) */
   track(): { map: string; course: string; cls: string };
   /** the newest completed lap and its replay (any lap, counted or not), for "Replay last lap" */
-  lastLap(): { lapMs: number; replay: Promise<Uint8Array | null> } | null;
+  lastLap(): { lapMs: number; replay: Promise<Uint8Array | null>; comparison?: LapComparison } | null;
+  /** Prepare and start a ghost race while the initiating menu screen is still current. */
+  raceLap?(bytes: Uint8Array, source: RaceLapSource, stillCurrent: () => boolean): Promise<boolean>;
+  ghostName?(): string | null;
+  clearGhost?(): void;
   /** open the replay player (loaded the first time) over the menu; throws with a message for the pilot */
   watch(bytes: Uint8Array, label: ReplayLabel, ui: ReplayUi): Promise<{ close(): void }>;
   /** this session's personal bests: the newest one, and the view when each was set (share cards) */
@@ -74,13 +90,14 @@ export interface MenuHost {
 
 /** Where a replay came from (its title in the player): a board entry, the pilot's best, the last lap, a file. */
 /** entryId: a leaderboard lap (its permalink, /?replay=id); startAt: lap time (s) to start from. */
-export interface ReplayLabel { source: 'board' | 'best' | 'last' | 'file'; pilot?: string; rank?: number | null; entryId?: number; startAt?: number }
+export interface ReplayLabel { source: 'board' | 'best' | 'last' | 'file'; pilot?: string; rank?: number | null; entryId?: number; startAt?: number; comparison?: LapComparison }
 /** What the player needs of the menu. */
 export interface ReplayUi { root: HTMLElement; open(o: NavOverlay): void; usingPad(): boolean; pads(): Gamepad[]; onClose(): void }
 
 const MODES: { id: GameMode; title: string; sub: string; icon: IconName }[] = [
   { id: 'free', title: 'Free flight', sub: 'No timer, no rules. Explore the map, practice lines and tricks.', icon: 'wind' },
   { id: 'race', title: 'Race', sub: 'Laps and best-lap timing through the gates. The next gate glows.', icon: 'timer' },
+  { id: 'freestyle', title: 'Scored freestyle', sub: 'Link rolls, flips, and marked gaps in a 60-second run.', icon: 'zap' },
   { id: 'drill', title: 'Hover drill', sub: 'Stay inside a 1.5 m sphere for 30 s. Scored, so you can see your throttle control improve.', icon: 'target' },
 ];
 
@@ -114,7 +131,7 @@ const isPreset = (s: DroneSpec) => PRESETS.some((p) => sameSpec(p, s) || sameSpe
 function loadMine(): DroneSpec | null { return load(MINE_KEY, parseSpec); }
 function keepMine(s: DroneSpec) { if (!isPreset(s)) save(MINE_KEY, s); }
 
-const SCREEN_NAMES: Record<Screen, string> = { title: 'Main menu', pause: 'Paused', new: 'New game', browser: 'Server browser', settings: 'Settings', guide: 'Betaflight quick start', about: 'About', leaderboard: 'Leaderboard', initials: 'Post your lap', share: 'Share your lap', build: 'Map builder' };
+const SCREEN_NAMES: Record<Screen, string> = { title: 'Main menu', pause: 'Paused', new: 'New game', browser: 'Server browser', settings: 'Settings', guide: 'Betaflight quick start', about: 'About', leaderboard: 'Leaderboard', initials: 'Post your lap', share: 'Share your lap', build: 'Map builder', flightSchool: 'Flight school', weekly: 'Weekly time trials', freestyleScore: 'Freestyle scorecard' };
 
 /**
  * Does a map have race gates? Known for the built-in maps; map packages (community, from disk) are
@@ -178,7 +195,7 @@ export class GameMenu {
   constructor(private host: MenuHost) {
     // every way into the air (quick fly, launch, rooms, respawn) goes through startFlight: track it
     // (an overlay object: everything else still reads through to the host, getters included)
-    this.host = Object.assign(Object.create(host) as MenuHost, { startFlight: (m: GameMode) => { this.activeMode = m; host.startFlight(m); } });
+    this.host = Object.assign(Object.create(host) as MenuHost, { startFlight: (m: GameMode, restart?: boolean) => { this.activeMode = m; host.startFlight(m, restart); } });
     this.ng = loadNg(host.sim());
     this.root.append(this.top, this.main, this.foot);
     this.nav = new MenuNav({
@@ -265,7 +282,7 @@ export class GameMenu {
     const scrollY = soft ? this.screenEl?.scrollTop ?? 0 : 0;
     const scr = el('section', { class: soft ? 'gm-screen gm-static' : 'gm-screen enter', 'aria-label': SCREEN_NAMES[s] });
     this.ini = null;
-    const build = { title: () => this.titleScreen(false), pause: () => this.titleScreen(true), new: () => this.newGame(), browser: () => this.browser(), settings: () => this.settings(), guide: () => this.guide(), about: () => this.about(), leaderboard: () => this.leaderboard(), initials: () => this.initials(), share: () => this.share(), build: () => this.buildScreen() }[s];
+    const build = { title: () => this.titleScreen(false), pause: () => this.titleScreen(true), new: () => this.newGame(), browser: () => this.browser(), settings: () => this.settings(), guide: () => this.guide(), about: () => this.about(), leaderboard: () => this.leaderboard(), initials: () => this.initials(), share: () => this.share(), build: () => this.buildScreen(), flightSchool: () => this.flightSchool(), weekly: () => this.weekly(), freestyleScore: () => this.freestyleScore() }[s];
     scr.append(build());
     runUnmounts(this.screenEl); // panels on the old screen drop their listeners (CLI output …)
     this.main.replaceChildren(scr);
@@ -369,17 +386,53 @@ export class GameMenu {
     });
   }
 
+  private flightSchool(): HTMLElement {
+    return this.lazy((m) => m.flightSchoolScreen({
+      backBar: () => this.backBar(),
+      openController: () => this.openSettings('controller'),
+      input: this.host.input,
+      start: async (lesson) => { if (await this.confirmFly()) await this.host.startFlightLesson(lesson); },
+    }), () => import('./flightSchool'), 'Flight school');
+  }
+
+  private weekly(): HTMLElement {
+    return this.lazy(([m, trials]) => m.weeklyScreen({
+      backBar: () => this.backBar(),
+      start: async (event, stillOpen) => {
+        const screen = this.screenEl;
+        if (await this.confirmFly()) await this.host.startWeekly(event, () => this.isOpen && this.screenEl === screen && stillOpen());
+      },
+      watch: (get, label) => void this.watch(get, label),
+      trials,
+      initials: () => defaultInitials(this.host.board.initials, loadPilot().name),
+    }), () => Promise.all([import('./weekly'), this.host.loadTrials()]), 'Weekly time trials');
+  }
+
+  private freestyleScore(): HTMLElement {
+    return this.lazy((m) => m.freestyleScore(this.backBar(), this.host.freestyleResult(), () => {
+      this.host.mp.leave();
+      history.replaceState(null, '', location.pathname);
+      this.host.startFlight('freestyle');
+      this.resume();
+    }), () => import('./freestyleScore'), 'Freestyle scorecard');
+  }
+
   private titleScreen(paused: boolean): HTMLElement {
     const mp = this.host.mp, last = paused ? this.host.lastLap() : null;
+    const freestyle = paused ? this.host.freestyleResult() : null;
     const items: HTMLElement[] = paused
       ? [
         this.item({ icon: 'play', title: 'Resume', sub: 'Back to the quad', primary: true, autofocus: true, onClick: () => this.close() }),
+        ...(freestyle ? [this.item({ icon: 'zap', title: 'Freestyle scorecard', sub: `${freestyle.points} points in your last run`, onClick: () => this.go('freestyleScore') })] : []),
         ...(this.host.editorBack?.() ? [this.item({ icon: 'wrench', title: 'Back to editor', sub: 'The map builder, where the quad is now', onClick: () => this.host.editorBack?.()?.() })] : []),
         ...(this.host.board.pending ? [this.item({ icon: 'trophy', title: 'Post your lap', sub: `New personal best ${formatLap(this.host.board.pending.lapMs)}: add your initials to the leaderboard`, onClick: () => this.openInitials() })] : []),
-        ...(last ? [this.item({ icon: 'video', title: 'Replay last lap', sub: `${formatLap(last.lapMs)}: watch it in FPV, chase, line of sight or orbit`, onClick: () => this.watch(() => last.replay.then((b) => b ?? { error: 'That lap couldn’t be recorded (the simulator was paused or stalled during it).' }), { source: 'last' }) })] : []),
+        ...(last ? [this.item({ icon: 'video', title: 'Replay last lap', sub: `${formatLap(last.lapMs)}: watch it in FPV, chase, line of sight or orbit`, onClick: () => this.watch(() => last.replay.then((b) => b ?? { error: 'That lap couldn’t be recorded (the simulator was paused or stalled during it).' }), { source: 'last', comparison: last.comparison }) })] : []),
+        ...this.racePauseItems(last),
         ...(this.host.shots.last ? [this.item({ icon: 'share', title: 'Share your lap', sub: `Personal best ${formatLap(this.host.shots.last.lapMs)} as a card for your Instagram Story`, onClick: () => this.openShare(this.host.shots.last!) })] : []),
-        this.item({ icon: 'rotate', title: 'Respawn', sub: 'Repaired quad, fresh battery, back on the pad', onClick: () => { this.host.startFlight(this.activeMode); this.close(); } }),
+        ...(!mp.spectating ? [this.item({ icon: 'rotate', title: 'Respawn', sub: 'Repaired quad, fresh battery, back on the pad', onClick: () => { this.host.startFlight(this.activeMode, true); this.close(); } })] : []),
         this.item({ icon: 'trophy', title: 'Leaderboard', sub: 'Fastest laps worldwide, by track and drone', onClick: () => this.go('leaderboard') }),
+        this.item({ icon: 'flag', title: 'Weekly time trials', sub: 'Fly this week’s course and compare results', onClick: () => this.go('weekly') }),
+        this.item({ icon: 'target', title: 'Flight school', sub: 'Controller setup, hover, turns, and your first lap', onClick: () => this.go('flightSchool') }),
         this.item({ icon: 'settings', title: 'Settings', sub: 'Betaflight, controller, drone, simulation', onClick: () => this.go('settings') }),
         this.item({ icon: 'book', title: 'Betaflight quick start', sub: 'Arming, modes, rates, PIDs, OSD', onClick: () => this.go('guide') }),
         ...(this.host.buildScreen && !this.host.editorBack?.() ? [this.item({ icon: 'wrench', title: 'Build', sub: 'Map builder: drafts, templates, your maps', onClick: () => this.go('build') })] : []),
@@ -388,12 +441,15 @@ export class GameMenu {
       ]
       : [
         this.item({ icon: 'play', title: this.inFlight ? 'Continue' : 'Quick fly', sub: this.inFlight ? 'Back to the quad' : `Tiny whoop, the easiest quad to fly · ${MAP_LIST[this.host.sim().mapId]?.name.split(' — ')[0] ?? 'Map'}`, primary: true, autofocus: true, onClick: () => (this.inFlight ? this.close() : this.quickFly()) }),
+        this.item({ icon: 'target', title: 'Flight school', sub: 'Controller setup, hover, turns, and your first lap', onClick: () => this.go('flightSchool') }),
         this.item({ icon: 'plus', title: 'New game', sub: 'Local flight or multiplayer: map, drone and mode', onClick: () => this.go('new') }),
         this.item({ icon: 'server', title: 'Server browser', sub: 'Join a public room and fly with others', onClick: () => this.go('browser') }),
         ...(this.host.buildScreen ? [this.item({ icon: 'wrench', title: 'Build', sub: 'Map builder: race courses, freestyle spots, research ranges', onClick: () => this.go('build') })] : []),
         this.item({ icon: 'trophy', title: 'Leaderboard', sub: 'Fastest laps worldwide, by track and drone', onClick: () => this.go('leaderboard') }),
+        this.item({ icon: 'flag', title: 'Weekly time trials', sub: 'Fly this week’s course and compare results', onClick: () => this.go('weekly') }),
+        this.item({ icon: 'drone', title: 'Garage', sub: 'Save and switch between builds and tunes', onClick: () => this.openSettings('garage') }),
         this.item({ icon: 'settings', title: 'Settings', sub: 'Betaflight, controller, drone, simulation', onClick: () => this.go('settings') }),
-        this.item({ icon: 'book', title: 'Betaflight quick start', sub: `${guideDone().size}/${CHAPTERS.length} chapters done`, onClick: () => this.go('guide') }),
+        this.item({ icon: 'book', title: 'Betaflight quick start', sub: `${guideDone().size}/${GUIDE_CHAPTERS.length} chapters done`, onClick: () => this.go('guide') }),
       ];
     const b = this.host.build(), info = b.info;
     const pilot = loadPilot();
@@ -404,7 +460,7 @@ export class GameMenu {
       el('div', {},
         paused ? el('h1', { class: 'gm-hero' }, 'PAUSED') : el('h1', { class: 'gm-hero' }, 'FPV SIM'),
         el('p', { class: 'gm-tagline' }, paused ? 'Disarmed · physics frozen' : 'Real Betaflight · real physics · real latency'),
-        paused ? null : this.roomCardView(),
+        paused ? this.roomActivityView() : this.roomCardView(),
         // phones / tablets: up front, before the pilot taps Quick fly
         touch ? el('div', { class: 'gm-callout warn gm-touch', role: 'note' }, icon('alert'),
           el('p', {}, el('b', {}, 'Desktop + controller needed'), ' (or pair a Bluetooth gamepad and press a button on it). FPV Sim has no touch controls.')) : null,
@@ -467,7 +523,13 @@ export class GameMenu {
   private mapTiles(onPick: () => void): HTMLElement {
     const race = this.ngTab === 'local' && this.ng.mode === 'race';
     // user maps (published by players, not reviewed) never sit among the official tiles: their own block below
-    const user = userMapsBlock({ selected: this.ng.map, onPick: (id) => { this.ng.map = id; onPick(); } });
+    const user = userMapsBlock({
+      selected: this.ng.map,
+      onPick: (id) => { this.ng.map = id; onPick(); },
+      onLaunch: this.ngTab === 'local' ? async ({ mapId, courseId, mode }) => {
+        if (await this.confirmFly()) this.launchLocal(mode, mapId, courseId);
+      } : undefined,
+    });
     return el('div', {}, el('div', { class: 'gm-grid gm-stagger', role: 'radiogroup', 'aria-label': 'Map' }, ...Object.entries(MAP_LIST).filter(([id]) => !isUserMapId(id)).map(([id, m]) => {
       const gates = mapHasGates(id);
       const blocked = race && gates !== true;
@@ -510,13 +572,25 @@ export class GameMenu {
   /** Spec for the New Game drone choice (-1 current, -2 the pilot's saved custom build, else a preset). */
   private chosenSpec(): DroneSpec { return this.ng.preset === -2 ? loadMine() ?? this.host.spec() : this.ng.preset >= 0 ? PRESETS[this.ng.preset] ?? this.host.spec() : this.host.spec(); }
 
-  private applyChoices() {
+  private applyChoices(courseId?: string) {
     if (this.ng.preset !== -1) {
       const next = this.chosenSpec();
       if (!sameSpec(next, this.host.spec())) { keepMine(this.host.spec()); this.host.applySpec(structuredClone(next)); }
     }
-    if (this.ng.map !== this.host.sim().mapId) this.host.applySim({ ...this.host.sim(), mapId: this.ng.map });
+    if (courseId !== undefined || this.ng.map !== this.host.sim().mapId) {
+      this.host.applySim({ ...this.host.sim(), mapId: this.ng.map, courseId: courseId ?? '', spawnId: '' });
+    }
     this.ng.preset = -1; this.saveNg(); // now the current build
+  }
+
+  private launchLocal(mode: GameMode, mapId: string, courseId?: string) {
+    this.host.mp.leave();
+    history.replaceState(null, '', location.pathname);
+    this.ng.map = mapId;
+    this.ng.mode = mode;
+    this.applyChoices(courseId);
+    this.host.startFlight(mode);
+    this.resume();
   }
 
   private summary(cta: HTMLElement, extra?: HTMLElement): HTMLElement {
@@ -540,10 +614,8 @@ export class GameMenu {
       void this.confirmFly().then(async (ok) => {
         if (!ok) return;
         await raceMap();
-        this.applyChoices();
-        this.host.mp.leave(); history.replaceState(null, '', location.pathname);
-        this.host.startFlight(this.ng.mode);
-        this.inFlight = true; this.close();
+        const courseId = this.ng.mode === 'race' && this.host.sim().courseId === FREESTYLE_COURSE ? '' : undefined;
+        this.launchLocal(this.ng.mode, this.ng.map, courseId);
       });
     } }, icon('play'), 'LAUNCH');
     return el('div', { class: 'gm-two' },
@@ -569,13 +641,13 @@ export class GameMenu {
   // -------------------------------------------------------------------------------------------
   // Multiplayer joins: Host, Join by code and the server browser wait in the menu for the room's
   // welcome ("Joining…", failures inline with Retry); the menu closes into flight only once in.
-  private pending: { from: JoinFrom; code: string; room?: { name: string; public: boolean } } | null = null;
+  private pending: { from: JoinFrom; code: string; room?: { name: string; public: boolean }; role?: RoomRole } | null = null;
   private joinViews: { from: JoinFrom; box: HTMLElement; btn?: HTMLButtonElement; label?: HTMLElement; idle?: string }[] = [];
   private roomCardDraw: (() => void) | null = null;
 
-  private startJoin(from: JoinFrom, code: string, room?: { name: string; public: boolean }) {
-    this.pending = { from, code, room };
-    this.host.joinRoom(code, room);
+  private startJoin(from: JoinFrom, code: string, room?: { name: string; public: boolean }, role?: RoomRole) {
+    this.pending = { from, code, room, role };
+    this.host.joinRoom(code, room, role);
     this.drawJoin();
   }
 
@@ -616,19 +688,35 @@ export class GameMenu {
         v.box.replaceChildren(el('div', { class: 'gm-callout warn', style: { margin: '12px 0 0' } }, icon('alert'),
           el('div', {}, el('p', {}, mp.error || 'Could not join the room.'),
             el('div', { class: 'gm-actions', style: { marginTop: '10px' } },
-              el('button', { class: 'gm-btn primary', 'data-key': `retry-${v.from}`, onclick: () => this.startJoin(p.from, p.code, p.room) }, icon('refresh'), 'Retry'), cancel))));
+              el('button', { class: 'gm-btn primary', 'data-key': `retry-${v.from}`, onclick: () => this.startJoin(p.from, p.code, p.room, p.role) }, icon('refresh'), 'Retry'), cancel))));
       } else v.box.replaceChildren();
     }
+  }
+
+  private roomActivityView(): HTMLElement {
+    const box = el('div');
+    if (!this.host.mp.active) return box;
+    void import('./roomActivity').then(({ roomActivity }) => {
+      if (!box.isConnected || !this.openState) return;
+      box.append(roomActivity(this.host.mp, {
+        loadedMap: () => this.host.track().map,
+        hasGates: probeGates,
+        resume: () => { if (!this.inFlight) this.host.startFlight('free'); this.resume(); },
+      }));
+    }, () => { if (box.isConnected) box.textContent = 'Room race controls could not load.'; });
+    return box;
   }
 
   /** Title screen while in (or joining) a room, e.g. opened from an invite link: Fly / Leave. */
   private roomCardView(): HTMLElement {
     const mp = this.host.mp;
     const title = el('h3', {}), sub = el('p', { class: 'gm-room-sub', style: { margin: '0 0 12px' } });
-    const fly = el('button', { class: 'gm-btn cta', 'data-key': 'room-fly', onclick: () => { if (!this.inFlight) this.host.startFlight('free'); this.inFlight = true; this.close(); } }, icon('play'), 'Fly') as HTMLButtonElement;
+    const flyLabel = el('span', {}, 'Fly');
+    const fly = el('button', { class: 'gm-btn cta', 'data-key': 'room-fly', onclick: () => { if (!this.inFlight) this.host.startFlight('free'); this.resume(); } }, icon('play'), flyLabel);
     const retry = el('button', { class: 'gm-btn primary', 'data-key': 'room-retry', onclick: () => mp.retry() }, icon('refresh'), 'Retry') as HTMLButtonElement;
     const leave = el('button', { class: 'gm-btn ghost', 'data-key': 'room-leave', onclick: () => { mp.leave(); history.replaceState(null, '', location.pathname); } }, icon('logout'), 'Leave');
-    const card = el('div', { class: 'gm-card', style: { margin: '0 0 18px', maxWidth: '520px' }, 'aria-live': 'polite' }, title, sub, el('div', { class: 'gm-actions' }, fly, retry, leave));
+    const card = el('div', { class: 'gm-card', style: { margin: '0 0 18px', maxWidth: '520px' } },
+      title, sub, el('div', { class: 'gm-actions' }, fly, retry, leave), this.roomActivityView());
     // (style.display, not the hidden attribute: .gm-card / .gm-btn set their own display)
     const show = (e: HTMLElement, on: boolean) => { e.style.display = on ? '' : 'none'; };
     const draw = () => {
@@ -636,11 +724,14 @@ export class GameMenu {
       show(card, on);
       if (!on) return;
       const s = mp.status;
+      const pilots = mp.spectatorPilots.length + Number(!mp.spectating);
+      const spectators = mp.peers.size + 1 - pilots;
       title.textContent = s === 'connected' ? `In room ${mp.room}` : s === 'error' ? `Couldn’t join room ${mp.room}` : s === 'reconnecting' ? `Reconnecting to room ${mp.room}…` : `Joining room ${mp.room}…`;
       sub.textContent = s === 'connected'
-        ? [`${mp.peers.size + 1} pilot${mp.peers.size ? 's' : ''}`, mp.latencyMs ? `ping ${Math.round(mp.latencyMs)} ms` : '', ...mp.versionNotes()].filter(Boolean).join(' · ')
+        ? [`${pilots} pilot${pilots === 1 ? '' : 's'}`, spectators ? `${spectators} watching` : '', mp.latencyMs ? `ping ${Math.round(mp.latencyMs)} ms` : '', ...mp.versionNotes()].filter(Boolean).join(' · ')
         : s === 'connecting' ? 'Connecting to the room server…' : mp.error;
       fly.disabled = s !== 'connected';
+      flyLabel.textContent = mp.spectating ? 'Watch' : 'Fly';
       show(retry, s === 'error');
     };
     draw();
@@ -657,6 +748,8 @@ export class GameMenu {
     // unlisted unless the host opts in: a public room shows the host's callsign to everyone
     const pub = el('input', { type: 'checkbox', checked: false, role: 'switch', 'aria-label': 'List publicly (shows your callsign)' }) as HTMLInputElement;
     const codeIn = el('input', { class: 'gm-input code', placeholder: 'CODE', maxlength: 8, 'aria-label': 'Room code', autocomplete: 'off', spellcheck: 'false' }) as HTMLInputElement;
+    const joinRole = el('select', { class: 'gm-input', 'aria-label': 'Room role' },
+      el('option', { value: 'pilot' }, 'Pilot'), el('option', { value: 'spectator' }, 'Spectator'));
     const msg = el('p', { class: 'gm-room-sub', role: 'status' });
     const hostLabel = el('span', {}, 'HOST ROOM'), joinLabel = el('span', {}, 'Join');
     const host = el('button', { class: 'gm-btn cta', style: { width: '100%' }, 'data-autofocus': true, onclick: () => {
@@ -667,8 +760,9 @@ export class GameMenu {
       const c = codeIn.value.trim().toUpperCase();
       if (!/^[A-Z0-9]{4,8}$/.test(c)) { msg.textContent = 'Room codes are 4–8 letters or digits.'; codeIn.focus(); return; }
       msg.textContent = '';
-      if (this.ng.preset !== -1) this.applyChoices();
-      this.startJoin('code', c);
+      const role = joinRole.value === 'spectator' ? 'spectator' : 'pilot';
+      if (role === 'pilot' && this.ng.preset !== -1) this.applyChoices();
+      this.startJoin('code', c, undefined, role);
     } }, icon('logout'), joinLabel) as HTMLButtonElement;
     codeIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') join.click(); });
     const joinStatus = this.joinView('code', join, joinLabel), hostStatus = this.joinView('host', host, hostLabel);
@@ -682,6 +776,7 @@ export class GameMenu {
             el('label', { class: 'gm-field', style: { margin: '0' } }, el('span', {}, 'Colour'), colorIn))),
         el('h2', { class: 'gm-section-title' }, 'Join by code'),
         el('div', { class: 'gm-card' },
+          el('label', { class: 'gm-field' }, el('span', {}, 'Join as'), joinRole),
           el('div', { style: { display: 'flex', gap: '12px' } }, codeIn, join), msg, joinStatus,
           el('p', { class: 'gm-room-sub', style: { margin: '10px 0 0' } }, 'Or open an invite link: it joins the room automatically.')),
         el('h2', { class: 'gm-section-title' }, 'Room map'),
@@ -695,7 +790,7 @@ export class GameMenu {
         // a map from disk (or an editor draft) stays on this computer; a published user map can be shared
         isLocalMapId(this.ng.map) ? el('p', { class: 'gm-room-sub' }, 'This map is loaded from your disk, so the room can’t get it: pilots stay on their own maps. Publish it (unlisted is fine) to share it in a room.')
           : isUserMapId(this.ng.map) ? el('p', { class: 'gm-room-sub' }, 'A user map: each pilot is asked before it loads.') : null)),
-      el('button', { class: 'gm-btn ghost', style: { width: '100%', marginTop: '12px' }, onclick: () => this.go('browser') }, icon('server'), 'Browse public rooms')));
+      el('button', { class: 'gm-btn ghost', style: { width: '100%', marginTop: '12px' }, onclick: () => this.go('browser') }, icon('server'), 'Browse public rooms'), this.roomActivityView()));
   }
 
   // -------------------------------------------------------------------------------------------
@@ -723,12 +818,17 @@ export class GameMenu {
       tbody.replaceChildren(...rows.map((x) => {
         const full = x.players >= x.max;
         const joinIt = () => { if (full || (this.pending && this.host.mp.status === 'connecting')) return; this.startJoin('browser', x.code); };
-        const tr = el('tr', { class: 'gm-row', tabindex: '0', role: 'button', 'aria-label': `Join ${x.name}, ${x.players} of ${x.max} pilots`, 'aria-disabled': full ? 'true' : undefined, onclick: joinIt, onkeydown: (e: KeyboardEvent) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); joinIt(); } } },
+        const watch = el('button', { class: 'gm-btn ghost', 'aria-label': `Watch ${x.name}`, onclick: (e: MouseEvent) => {
+          e.stopPropagation();
+          if (!this.pending || this.host.mp.status !== 'connecting') this.startJoin('browser', x.code, undefined, 'spectator');
+        } }, 'Watch');
+        const tr = el('tr', { class: 'gm-row', onclick: joinIt },
           el('td', {}, el('div', { class: 'gm-room-name' }, x.name), el('div', { class: 'gm-room-sub' }, `hosted by ${x.host}`)),
           el('td', {}, x.map ? MAP_LIST[x.map]?.name.split(' — ')[0] ?? x.map : '—'),
           el('td', {}, el('span', { class: 'gm-cap' }, el('span', { class: 'gm-capbar' }, el('i', { style: { width: `${(100 * x.players) / x.max}%` } })), `${x.players}/${x.max}`)),
           el('td', {}, el('code', { style: { letterSpacing: '.15em' } }, x.code)),
-          el('td', {}, full ? el('span', { class: 'gm-badge rose' }, 'FULL') : el('span', { class: 'gm-badge green' }, 'JOIN')));
+          el('td', {}, el('div', { class: 'gm-actions' },
+            full ? el('span', { class: 'gm-badge rose' }, 'FULL') : el('button', { class: 'gm-btn primary', 'aria-label': `Join ${x.name}` }, 'Join'), watch)));
         return tr;
       }));
       if (r.error) empty.replaceChildren(el('div', { class: 'gm-empty' }, icon('wifiOff'), el('h4', {}, 'Can’t reach the room server'), el('p', {}, r.error), el('p', {}, 'You can still join with a code, or host a room under New game → Multiplayer.')));
@@ -802,8 +902,58 @@ export class GameMenu {
       setTabs: (t) => { this.tabs = t; },
       post: (map, course, cls) => { if (this.host.board.offer(map, course, cls)) { this.iniReturn = 'back'; this.go('initials'); } },
       watch: (get, label) => void this.watch(get, label),
+      race: this.host.raceLap ? (get, source) => void this.launchRaceLap(get, source) : undefined,
       share: (map, course, cls, entry) => this.openShare({ map, course, cls, entry }),
     }));
+  }
+
+  private racePauseItems(last: ReturnType<MenuHost['lastLap']>): HTMLElement[] {
+    const items: HTMLElement[] = [];
+    const track = this.host.track();
+    const pb = this.host.raceLap && this.host.board.pb(track.map, track.course, track.cls);
+    if (pb) items.push(this.item({ icon: 'flag', title: 'Race your best', sub: `Race the ghost of your ${formatLap(pb.lapMs)} personal best`, onClick: () => void this.launchRaceLap(
+      async () => (await this.host.board.localReplay(track.map, track.course, track.cls)) ?? { error: 'Your personal best has no saved replay. Fly a new best to race its ghost.' },
+      { ...track, lapMs: pb.lapMs, name: 'Your best' },
+    ) }));
+    const ghost = this.host.ghostName?.();
+    if (ghost && this.host.clearGhost) items.push(this.item({ icon: 'flag', title: 'Remove race ghost', sub: ghost, onClick: () => { this.host.clearGhost?.(); this.render(true); } }));
+    const comparison = last?.comparison;
+    const finish = comparison?.splits.at(-1);
+    if (last && comparison && finish) {
+      const loss = comparison.largestLoss;
+      const total = `${splitDelta(finish.deltaMs)} vs. ${comparison.name}`;
+      const detail = loss ? ` · Biggest loss ${splitDelta(loss.sectorMs)} to ${splitName(loss.index, comparison.splits.length)}` : '';
+      items.push(this.item({ icon: 'video', title: 'Lap debrief', sub: total + detail, onClick: () => void this.watch(
+        () => last.replay.then((bytes) => bytes ?? { error: 'That lap couldn’t be recorded.' }),
+        { source: 'last', comparison, startAt: loss?.start ?? 0 },
+      ) }));
+    }
+    return items;
+  }
+
+  async launchRaceLap(get: () => Promise<Uint8Array | { error: string }>, source: RaceLapSource) {
+    if (this.watching || !this.openState || !this.host.raceLap) return;
+    this.watching = true;
+    const screen = this.screenEl;
+    const stillCurrent = () => this.openState && this.screenEl === screen;
+    const wait = el('div', { class: 'rp-loading', role: 'status', 'aria-live': 'polite' }, el('div', { class: 'gm-card' }, el('span', { class: 'rp-spinner', 'aria-hidden': 'true' }), 'Loading race ghost…'));
+    this.root.append(wait);
+    let fail = '';
+    try {
+      const bytes = await get();
+      if (!stillCurrent()) return;
+      if (!(bytes instanceof Uint8Array)) fail = bytes.error;
+      else if (await this.host.raceLap(bytes, source, stillCurrent) && stillCurrent()) {
+        this.activeMode = 'race';
+        this.resume();
+      }
+    } catch (e) {
+      fail = (e as Error)?.message || String(e);
+    } finally {
+      wait.remove();
+      this.watching = false;
+    }
+    if (fail && stillCurrent()) await confirmDialog({ title: 'Can’t race this lap', body: fail, ok: 'OK', cancel: 'Close' });
   }
 
   private initials(): HTMLElement {
@@ -933,7 +1083,13 @@ export class GameMenu {
 
   // -------------------------------------------------------------------------------------------
   // Betaflight quick start guide
+  private guideModule?: typeof import('./guide');
   private guide(): HTMLElement {
+    if (this.guideModule) return this.guideContent(this.guideModule);
+    return this.lazy((module) => this.guideContent(this.guideModule = module), () => import('./guide'), 'Betaflight quick start');
+  }
+
+  private guideContent({ CHAPTERS }: typeof import('./guide')): HTMLElement {
     const done = guideDone();
     const c = CHAPTERS[this.chapter] ?? CHAPTERS[0];
     markDone(c.id);

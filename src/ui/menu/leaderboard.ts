@@ -4,6 +4,7 @@
 // (theme.css).
 import { CUSTOM, TRACKS } from '../../../server/src/leaderboardCore';
 import { defaultInitials, LapBoard, onBoard, PendingPb } from '../../app/leaderboard';
+import type { RaceLapSource } from '../../app/raceGhost';
 import { CLASS_IDS, className } from '../../builder/droneClass';
 import { MAP_LIST, MAPS } from '../../maps/maps';
 import { MAX_REPLAY_BYTES, REPLAY_EXT } from '../../../server/src/replayFormat';
@@ -56,6 +57,8 @@ export interface BoardScreenHost {
   post(map: string, course: string, cls: string): void;
   /** play a replay (fetched / read by get) */
   watch(get: () => Promise<Uint8Array | { error: string }>, label: ReplayLabel): void;
+  /** Start a flight against the selected replay. */
+  race?(get: () => Promise<Uint8Array | { error: string }>, source: RaceLapSource): void;
   /** share a personal best, or one of the pilot's own entries, as a card (src/share/) */
   share?(map: string, course: string, cls: string, entry?: BoardEntry): void;
 }
@@ -114,7 +117,7 @@ export function boardScreen(h: BoardScreenHost): HTMLElement {
       return;
     }
     const list = r?.entries ?? [];
-    tbody.replaceChildren(...list.map((e, i) => row(e, i + 1, h.board.isMine(e.id))));
+    tbody.replaceChildren(...list.map((e, i) => row(t, e, i + 1, h.board.isMine(e.id))));
     if (r?.error) empty.replaceChildren(el('div', { class: 'gm-empty' }, icon('wifiOff'), el('h4', {}, 'Can’t reach the leaderboard'), el('p', {}, r.error),
       el('p', {}, 'Your personal bests are saved on this computer: post them here once you are back online.')));
     else if (!list.length) empty.replaceChildren(el('div', { class: 'gm-empty' }, icon('trophy'), el('h4', {}, 'No laps on this board yet'),
@@ -122,9 +125,13 @@ export function boardScreen(h: BoardScreenHost): HTMLElement {
     else empty.replaceChildren();
   };
 
-  const watchEntry = (e: BoardEntry, rank: number) => h.watch(() => fetchReplay(e.id).then((x) => ('bytes' in x ? x.bytes : x)), { source: 'board', pilot: e.initials, rank, entryId: e.id });
-  // a row with a replay plays it (A / Enter / click on the row, or its Watch button)
-  const row = (e: BoardEntry, rank: number, me: boolean) => el('tr', {
+  const getEntryReplay = (id: number) => () => fetchReplay(id).then((x) => ('bytes' in x ? x.bytes : x));
+  const watchEntry = (e: BoardEntry, rank: number) => h.watch(getEntryReplay(e.id), { source: 'board', pilot: e.initials, rank, entryId: e.id });
+  const raceButton = (key: string, get: () => Promise<Uint8Array | { error: string }>, source: RaceLapSource) => h.race
+    ? el('button', { class: 'gm-btn lb-watch-btn', 'data-key': key, 'aria-label': `Race this lap against ${source.name}, ${formatLap(source.lapMs)}`,
+      onclick: () => h.race?.(get, source) }, icon('flag'), 'Race this lap') : null;
+  // A / Enter / click on a row plays its replay, as does its Watch button.
+  const row = (t: Track | undefined, e: BoardEntry, rank: number, me: boolean) => el('tr', {
     class: `gm-row lb-row${me ? ' me' : ''}${e.replay ? ' has-replay' : ''}`, tabindex: '0',
     'aria-label': `Rank ${rank}: ${e.initials}, ${formatLap(e.lapMs)}, ${e.summary}${me ? ' (you)' : ''}${e.replay ? '. Has a replay' : ''}`,
     onclick: (ev: Event) => { if (e.replay && !(ev.target as Element).closest('button')) watchEntry(e, rank); },
@@ -136,7 +143,9 @@ export function boardScreen(h: BoardScreenHost): HTMLElement {
     el('td', { class: 'lb-drone' }, e.summary),
     el('td', { class: 'lb-date' }, shortDate(e.at)),
     el('td', { class: 'lb-watch' }, e.replay
-      ? el('button', { class: 'gm-btn lb-watch-btn', tabindex: '-1', 'data-key': `lb-watch-${e.id}`, 'aria-label': `Watch the replay of ${e.initials}’s ${formatLap(e.lapMs)}`, onclick: () => watchEntry(e, rank) }, icon('play'), 'Watch')
+      ? el('div', { class: 'lb-replay-actions' },
+        el('button', { class: 'gm-btn lb-watch-btn', tabindex: '-1', 'data-key': `lb-watch-${e.id}`, 'aria-label': `Watch the replay of ${e.initials}’s ${formatLap(e.lapMs)}`, onclick: () => watchEntry(e, rank) }, icon('play'), 'Watch'),
+        t ? raceButton(`lb-race-${e.id}`, getEntryReplay(e.id), { map: t.map, course: t.course, cls: e.cls, lapMs: e.lapMs, name: e.initials }) : null)
       : el('span', { class: 'lb-noreplay', title: 'Posted before replays existed' }, 'No replay')));
 
   const shareBtn = (e: BoardEntry) => {
@@ -154,15 +163,18 @@ export function boardScreen(h: BoardScreenHost): HTMLElement {
     const status = pb.submitted ? (rank > 0 ? `#${rank} on the board` : `posted ${shortDate(pb.submitted.at)}`) : 'not posted yet';
     const postable = !pb.submitted && pb.splitsMs.length > 0;
     // its replay, if this browser kept one (looked up once per board shown)
-    const watch = el('span');
+    const replayActions = el('div', { class: 'lb-replay-actions' });
     const cls = f.cls;
     void h.board.localReplay(t.map, t.course, cls).then((bytes) => {
-      if (!bytes || !watch.isConnected) return;
-      watch.replaceWith(el('button', { class: 'gm-btn', 'data-key': 'lb-watch-mine', onclick: () => h.watch(async () => bytes, { source: 'best' }) }, icon('play'), 'Watch'));
+      if (!bytes || !replayActions.isConnected) return;
+      const get = async () => bytes;
+      replayActions.append(el('button', { class: 'gm-btn lb-watch-btn', 'data-key': 'lb-watch-mine', onclick: () => h.watch(get, { source: 'best' }) }, icon('play'), 'Watch'));
+      const race = raceButton('lb-race-mine', get, { map: t.map, course: t.course, cls, lapMs: pb.lapMs, name: 'Your best' });
+      if (race) replayActions.append(race);
     });
     mine.replaceChildren(el('div', { class: 'gm-card lb-mine' },
       el('div', {}, el('h3', {}, 'Your best'), el('p', {}, el('b', { class: 'lb-time' }, formatLap(pb.lapMs)), ` · ${shortDate(pb.at)} · ${status}`)),
-      el('div', { class: 'gm-actions' }, watch,
+      el('div', { class: 'gm-actions' }, replayActions,
         postable ? el('button', { class: 'gm-btn primary', 'data-key': 'lb-post', onclick: () => h.post(t.map, t.course, f.cls) }, icon('trophy'), 'Post to leaderboard') : null,
         h.share ? el('button', { class: 'gm-btn', 'data-key': 'lb-share-mine', onclick: () => h.share!(t.map, t.course, f.cls) }, icon('share'), 'Share') : null)));
   };

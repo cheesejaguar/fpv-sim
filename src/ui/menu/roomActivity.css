@@ -1,0 +1,41 @@
+.room-activity { margin-top: 0.9rem; }
+.room-activity [hidden], .room-flight-overlay[hidden], .room-flight-overlay [hidden] { display: none; }
+.room-activity .gm-actions { margin-top: 0.55rem; }
+.room-activity-error { color: #ffb7a3; }
+.room-laps { display: flex; align-items: center; gap: 0.55rem; }
+.room-laps .gm-input { width: auto; }
+.room-standings { margin: 0.45rem 0; padding-left: 1.6rem; font-variant-numeric: tabular-nums; }
+.room-standings li { padding: 0.2rem 0; }
+.room-standing-row { display: flex; justify-content: space-between; gap: 0.5rem; }
+.room-standing-row > span:last-child { flex-shrink: 0; }
+.room-pilot-name { overflow-wrap: anywhere; }
+.room-pilot-name i { display: inline-block; width: 0.5em; height: 0.5em; border-radius: 50%; margin-inline-end: 0.5em; }
+.room-spectator-controls { display: flex; flex-wrap: wrap; gap: 0.45rem 0.65rem; margin-block: 0.5rem; }
+.room-spectator-controls label { display: inline-flex; align-items: center; gap: 0.4rem; min-width: 0; }
+.room-spectator-controls select, .room-flight-overlay button {
+  font: inherit;
+  max-width: 13em;
+  padding: 0.3em 0.45em;
+  background: #1b2133;
+  color: #fff;
+  border: 1px solid #777d96;
+  border-radius: 6px;
+}
+.room-flight-overlay {
+  position: fixed;
+  top: max(14px, env(safe-area-inset-top));
+  right: max(14px, env(safe-area-inset-right));
+  z-index: 11;
+  width: min(19rem, calc(100vw - 28px));
+  max-height: 48vh;
+  overflow: auto;
+  box-sizing: border-box;
+  padding: 0.55rem 0.75rem;
+  font: 600 0.9rem/1.35 'Chakra Petch', sans-serif;
+  color: #f4f7ff;
+  border: 1px solid #47526f;
+  border-radius: 10px;
+  background: rgba(15, 18, 31, 0.94);
+}
+.room-flight-overlay h2 { margin: 0; color: #def6ff; font-size: 1.1rem; }
+.room-waiting { margin: 0.35rem 0; }

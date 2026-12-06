@@ -4,6 +4,8 @@
 //   GET /leaderboard?map=&course=&class=   -> a global lap leaderboard, JSON, CORS
 //   GET /leaderboard/entry/:id             -> one entry, its track, rank and board top 5 (share links), JSON, CORS
 //   POST /leaderboard                      -> submit a lap with its replay (allowed origins only)
+//   GET /leaderboard/weekly[/:week]         -> current or archived weekly time trial and standings
+//   POST /leaderboard/weekly/:week          -> submit a lap to the named UTC week
 //   GET /leaderboard/:id/replay            -> an entry's replay (.fpvreplay), CORS, cached
 //   DELETE /leaderboard/:id                -> remove an entry (Authorization: Bearer ADMIN_TOKEN)
 //   /maps, /maps/u-…[/package.zip|/preview|/report|/status] -> published user maps (mapStore.ts)
@@ -20,7 +22,8 @@ import { HEARTBEAT_MS, LobbyCore, RoomListing } from './lobbyCore';
 import { checkReplay } from './replayCheck';
 import { MAX_REPLAY_BYTES, REPLAY_MIME } from './replayFormat';
 import { isMapsPath, mapsRoute } from './mapStore';
-import { MAP_RE, MAX_MSG_BYTES, originAllowed, PING, PONG, RoomCore, Sock, SockState, validMeta } from './roomCore';
+import { MAP_RE, MAX_MSG_BYTES, originAllowed, PING, PONG, RoomCore, SavedHeat, Sock, SockState, validMeta } from './roomCore';
+import { weeklyEventAt, weeklyEventById, weeklyMatch, weeklyOpen } from './weeklyCore';
 // the user-map index Durable Object (mapStore.ts), exported here as the runtime requires
 export { MapIndex } from './mapStore';
 
@@ -206,7 +209,19 @@ async function leaderboard(req: Request, env: Env, url: URL, ctx?: ExecutionCont
     await edgeCache()?.delete(replayKey(id)).catch(() => false);
     return json(await r.text(), r.status, { 'Cache-Control': 'no-store' });
   }
-  if (url.pathname !== '/leaderboard') return new Response('not found', { status: 404 });
+  const weekly = /^\/leaderboard\/weekly(?:\/([^/]+))?$/.exec(url.pathname);
+  if (url.pathname !== '/leaderboard' && !weekly) return new Response('not found', { status: 404 });
+  const reply = (body: unknown, status: number) => json(body, status, { 'Cache-Control': 'no-store', ...c });
+  if (req.method === 'GET' && weekly) {
+    const qs = new URLSearchParams();
+    if (weekly[1]) qs.set('event', weekly[1]);
+    try {
+      const r = await boardStub(env).fetch(`https://board/weekly?${qs}`);
+      return reply(await r.text(), r.status);
+    } catch {
+      return reply({ error: 'weekly time trials unavailable' }, 503);
+    }
+  }
   if (req.method === 'GET') {
     const q = parseQuery(url.searchParams);
     if (!q) return json({ entries: [], error: 'unknown board' }, 400, { 'Cache-Control': 'no-store', ...c });
@@ -216,9 +231,11 @@ async function leaderboard(req: Request, env: Env, url: URL, ctx?: ExecutionCont
       return json({ entries: [], error: 'leaderboard unavailable' }, 503, { 'Cache-Control': 'no-store', ...c });
     }
   }
-  if (req.method !== 'POST') return new Response('method not allowed', { status: 405, headers: c });
-  const reply = (body: unknown, status: number) => json(body, status, { 'Cache-Control': 'no-store', ...c });
+  if (req.method !== 'POST' || (weekly && !weekly[1])) return new Response('method not allowed', { status: 405, headers: c });
   if (!originAllowed(req.headers.get('Origin'), allowList(env))) return reply({ ok: false, error: 'origin not allowed' }, 403);
+  const event = weekly ? weeklyEventById(weekly[1]) : null;
+  if (weekly && !event) return reply({ ok: false, error: 'unknown weekly event' }, 404);
+  if (event && !weeklyOpen(event, Date.now())) return reply({ ok: false, error: 'this weekly event is closed to submissions' }, 409);
   if (Number(req.headers.get('Content-Length') ?? 0) > MAX_POST_BYTES) return reply({ ok: false, error: 'too big' }, 413);
   // the lap's JSON and its replay (packLap); a body without the envelope is a bare JSON lap
   const body = await readBody(req, MAX_POST_BYTES);
@@ -228,6 +245,7 @@ async function leaderboard(req: Request, env: Env, url: URL, ctx?: ExecutionCont
   try { raw = JSON.parse(lap ? lap.json : new TextDecoder().decode(body)); } catch { return reply({ ok: false, error: 'bad json' }, 400); }
   const p = parseSubmission(raw);
   if (!p.ok) return reply({ ok: false, error: p.error }, 400);
+  if (event && !weeklyMatch(event, p.sub)) return reply({ ok: false, error: 'this lap is for another course or drone class' }, 400);
   if (!lap?.replay.length) return reply({ ok: false, error: 'a lap is posted with its replay' }, 400);
   if (lap.replay.length > MAX_REPLAY_BYTES) return reply({ ok: false, error: 'replay too big' }, 413);
   const ip = req.headers.get('CF-Connecting-IP') ?? '';
@@ -238,12 +256,18 @@ async function leaderboard(req: Request, env: Env, url: URL, ctx?: ExecutionCont
   // the replay must fly the lap it came with (gates in order at the splits, plausible for the class)
   const check = await checkReplay(lap.replay, p.sub);
   if (!check.ok) return reply({ ok: false, error: check.error }, 400);
+  if (event && (!Number.isSafeInteger(check.header.date) || !weeklyOpen(event, check.header.date))) {
+    return reply({ ok: false, error: 'the replay was recorded outside this weekly event' }, 400);
+  }
   // the board stores hashes only: of the client's random token (one entry per pilot per board) and
   // of its IP (entries per network), both salted
   const [owner, net] = await Promise.all([hashIp(`client|${p.sub.client}`, env.IP_SALT), ip ? hashIp(ip, env.IP_SALT) : Promise.resolve('')]);
-  const r = await boardStub(env).fetch('https://board/submit', { method: 'POST', body: packBoard({ raw, owner, net }, lap.replay) });
-  const track = trackKey(p.sub.map, p.sub.course);
-  for (const k of boardCache.keys()) if (k.startsWith(`${track}|`)) boardCache.delete(k);
+  const destination = event ? `https://board/submit?event=${event.id}` : 'https://board/submit';
+  const r = await boardStub(env).fetch(destination, { method: 'POST', body: packBoard({ raw, owner, net }, lap.replay) });
+  if (!event) {
+    const track = trackKey(p.sub.map, p.sub.course);
+    for (const k of boardCache.keys()) if (k.startsWith(`${track}|`)) boardCache.delete(k);
+  }
   entryCache.clear(); // ranks on that board may have moved
   // entries this lap replaced or pushed off the board: their replays leave this data centre's cache now
   let text = await r.text();
@@ -329,7 +353,7 @@ export class Room implements DurableObject {
     // pings never wake (or bill) a hibernated room: the runtime answers them
     this.state.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING, PONG));
     this.ready = this.state.blockConcurrencyWhile(async () => {
-      const saved = await this.state.storage.get<unknown>(['map', 'code', 'meta']);
+      const saved = await this.state.storage.get<unknown>(['map', 'code', 'meta', 'heat']);
       const map = saved.get('map'), code = saved.get('code'), meta = saved.get('meta');
       if (typeof map === 'string' && MAP_RE.test(map)) this.core.map = map;
       if (typeof code === 'string' && CODE_RE.test(code)) { this.code = code; this.codeSaved = true; }
@@ -339,6 +363,8 @@ export class Room implements DurableObject {
       // woken from hibernation: rebuild the roster from the sockets' attachments (same ids, no join
       // broadcast, no second welcome), so pilots never notice the room slept
       for (const ws of this.state.getWebSockets()) this.core.restore(ws as unknown as Sock, ws.deserializeAttachment());
+      const heat = saved.get('heat') as SavedHeat | undefined;
+      if (heat) this.core.restoreHeat(heat);
     });
   }
 
@@ -366,45 +392,63 @@ export class Room implements DurableObject {
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     await this.ready;
     const sock = ws as unknown as Sock;
+    const heatRevision = this.core.heatRevision;
     if (typeof message !== 'string') {
       // the protocol is text only; oversized binary ends the connection like oversized text
-      if (message.byteLength > MAX_MSG_BYTES) await this.settle(this.core.drop(sock, 1009, 'message too big') ? 'roster' : null);
+      if (message.byteLength > MAX_MSG_BYTES) {
+        const left = this.core.drop(sock, 1009, 'message too big');
+        await this.persistHeat(heatRevision);
+        await this.settle(left ? 'roster' : null);
+      }
       return;
     }
     const res = this.core.message(sock, message); // size-checked first: nothing oversized is parsed or stored
     // only an accepted hello is stored, so hibernation can restore the pilot (repeated hellos cost
     // nothing). Every socket's attachment carries the room's next id too, so a restored room never
     // hands out the id of a pilot who already left.
-    if (res.joined) for (const w of this.state.getWebSockets()) { const s = this.core.state(w as unknown as Sock); if (s) w.serializeAttachment(s); }
-    if (res.mapChanged || res.metaChanged) {
-      const puts: Record<string, unknown> = {};
-      if (res.mapChanged) puts.map = res.mapChanged;
-      if (res.metaChanged) puts.meta = this.core.meta;
-      await this.state.storage.put(puts);
-      this.wiped = false;
-    }
-    if (res.joined || res.left) await this.settle('roster');
+    if (res.joined || res.roleChanged) for (const w of this.state.getWebSockets()) { const s = this.core.state(w as unknown as Sock); if (s) w.serializeAttachment(s); }
+    const puts: Record<string, unknown> = {};
+    if (res.mapChanged) puts.map = res.mapChanged;
+    if (res.metaChanged) puts.meta = this.core.meta;
+    const heatChanged = this.core.heatRevision !== heatRevision;
+    if (heatChanged) puts.heat = this.core.savedHeat();
+    if (Object.keys(puts).length) { await this.state.storage.put(puts); this.wiped = false; }
+    if (res.joined || res.left || res.roleChanged) await this.settle('roster');
     else if (res.mapChanged) await this.settle('map');
+    else if (heatChanged) await this.schedule();
   }
 
-  async webSocketClose(ws: WebSocket): Promise<void> {
+  async webSocketClose(ws: WebSocket, code?: number, reason?: string): Promise<void> {
     await this.ready;
-    const left = this.core.close(ws as unknown as Sock);
+    const heatRevision = this.core.heatRevision;
+    const left = this.core.close(ws as unknown as Sock, code === 1000 && reason === 'leave');
     try { ws.close(); } catch { /* already closed */ }
+    await this.persistHeat(heatRevision);
     await this.settle(left ? 'roster' : null);
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
     await this.ready;
-    await this.settle(this.core.close(ws as unknown as Sock) ? 'roster' : null);
+    const heatRevision = this.core.heatRevision;
+    const left = this.core.close(ws as unknown as Sock);
+    await this.persistHeat(heatRevision);
+    await this.settle(left ? 'roster' : null);
   }
 
-  /** Hello deadlines, debounced directory reports and the public-room heartbeat share one alarm. */
+  private async persistHeat(previous: number) {
+    if (this.core.heatRevision === previous) return;
+    this.wiped = false;
+    await this.state.storage.put('heat', this.core.savedHeat());
+  }
+
+  /** Hello deadlines, heat transitions, directory reports and the heartbeat share one alarm. */
   async alarm(): Promise<void> {
     await this.ready;
     this.alarmAt = null;
-    this.core.sweep(Date.now()); // sockets that never said hello
-    if (this.core.size === 0) { await this.wipe(); return; }
+    const heatRevision = this.core.heatRevision;
+    this.core.sweep(Date.now());
+    if (this.core.size === 0 && this.core.heatDeadline() === null) { await this.wipe(); return; }
+    await this.persistHeat(heatRevision);
     const now = Date.now();
     const heartbeat = this.core.meta?.public && now - this.lastReport >= HEARTBEAT_MS - 100;
     if ((this.reportDue && now >= this.reportDue - 100) || heartbeat) await this.report(0);
@@ -413,7 +457,7 @@ export class Room implements DurableObject {
 
   /** After a change: wipe an empty room, else tell the directory (debounced) and re-arm the alarm. */
   private async settle(kind: 'roster' | 'map' | null): Promise<void> {
-    if (this.core.size === 0) { await this.wipe(); return; }
+    if (this.core.size === 0 && this.core.heatDeadline() === null) { await this.wipe(); return; }
     if (kind) await this.report(kind === 'roster' ? REPORT_URGENT_MS : REPORT_MIN_MS);
     await this.schedule();
   }
@@ -441,6 +485,8 @@ export class Room implements DurableObject {
     let at = Infinity;
     const hello = this.core.helloDeadline();
     if (hello !== null) at = Math.min(at, hello);
+    const heat = this.core.heatDeadline();
+    if (heat !== null) at = Math.min(at, heat);
     if (this.reportDue) at = Math.min(at, this.reportDue);
     if (this.code && this.core.meta?.public && this.core.players().length) at = Math.min(at, this.lastReport + HEARTBEAT_MS);
     // an earlier alarm than needed just fires and re-arms: only move it earlier (fewer storage writes)
@@ -505,7 +551,8 @@ const SCHEMA = [
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     map TEXT NOT NULL, course TEXT NOT NULL, cls TEXT NOT NULL,
     owner TEXT NOT NULL, net TEXT NOT NULL,
-    initials TEXT NOT NULL, lap_ms INTEGER NOT NULL, splits TEXT NOT NULL, summary TEXT NOT NULL, at INTEGER NOT NULL
+    initials TEXT NOT NULL, lap_ms INTEGER NOT NULL, splits TEXT NOT NULL, summary TEXT NOT NULL, at INTEGER NOT NULL,
+    event TEXT NOT NULL DEFAULT ''
   )`,
   'CREATE INDEX IF NOT EXISTS laps_track ON laps (map, course, lap_ms)',
   // an entry's replay (.fpvreplay, ≤ MAX_REPLAY_BYTES), deleted with its entry. Entries posted before
@@ -527,10 +574,14 @@ export class Leaderboard implements DurableObject {
   constructor(state: DurableObjectState, _env: Env) {
     this.sql = state.storage.sql as unknown as Sql;
     for (const q of SCHEMA) this.sql.exec(q);
+    if (!this.sql.exec('PRAGMA table_info(laps)').toArray().some((column) => column.name === 'event')) {
+      this.sql.exec("ALTER TABLE laps ADD COLUMN event TEXT NOT NULL DEFAULT ''");
+    }
+    this.sql.exec('CREATE INDEX IF NOT EXISTS laps_event_track ON laps (event, map, course, lap_ms)');
   }
 
-  private track(map: string, course: string): Entry[] {
-    return this.sql.exec('SELECT id, map, course, cls, owner, net, initials, lap_ms, splits, summary, at, EXISTS (SELECT 1 FROM replays WHERE lap_id = laps.id) AS has_replay FROM laps WHERE map = ? AND course = ?', map, course).toArray().map((r) => ({
+  private track(map: string, course: string, event = ''): Entry[] {
+    return this.sql.exec('SELECT id, map, course, cls, owner, net, initials, lap_ms, splits, summary, at, EXISTS (SELECT 1 FROM replays WHERE lap_id = laps.id) AS has_replay FROM laps WHERE event = ? AND map = ? AND course = ?', event, map, course).toArray().map((r) => ({
       id: Number(r.id), map: String(r.map), course: String(r.course), cls: String(r.cls), owner: String(r.owner), net: String(r.net),
       initials: String(r.initials), lapMs: Number(r.lap_ms), splitsMs: JSON.parse(String(r.splits)) as number[], summary: String(r.summary), at: Number(r.at),
       replay: Number(r.has_replay) === 1,
@@ -551,6 +602,15 @@ export class Leaderboard implements DurableObject {
       if (!q) return out({ entries: [], error: 'unknown board' }, 400);
       return out({ map: q.map, course: q.course, class: q.cls, entries: ranked(this.track(q.map, q.course), q.cls).map(toPublic), now: Date.now() });
     }
+    if (url.pathname === '/weekly' && req.method === 'GET') {
+      const now = Date.now(), current = weeklyEventAt(now), id = url.searchParams.get('event');
+      const event = id === null ? current : weeklyEventById(id);
+      if (!current || !event || event.opensAt > now) return out({ error: 'unknown weekly event' }, 404);
+      const archive = this.sql.exec("SELECT DISTINCT event FROM laps WHERE event > '' AND event < ? ORDER BY event DESC", current.id)
+        .toArray().map((r) => weeklyEventById(String(r.event))).filter((event) => event !== null);
+      const entries = ranked(this.track(event.map, event.course, event.id), event.cls).map(toPublic);
+      return out({ event, current, archive, entries, now });
+    }
     if (url.pathname === '/replay') {
       const id = Number(url.searchParams.get('id'));
       const row = Number.isInteger(id) ? this.sql.exec('SELECT data FROM replays WHERE lap_id = ?', id).toArray()[0] : undefined;
@@ -559,8 +619,8 @@ export class Leaderboard implements DurableObject {
     }
     if (url.pathname === '/entry') {
       const id = Number(url.searchParams.get('id'));
-      const at = Number.isInteger(id) && id > 0 ? this.sql.exec('SELECT map, course FROM laps WHERE id = ?', id).toArray()[0] : undefined;
-      const view = at ? entryView(this.track(String(at.map), String(at.course)), id) : null;
+      const at = Number.isInteger(id) && id > 0 ? this.sql.exec('SELECT map, course, event FROM laps WHERE id = ?', id).toArray()[0] : undefined;
+      const view = at ? entryView(this.track(String(at.map), String(at.course), String(at.event)), id) : null;
       return view ? out(view) : out({ error: 'not found' }, 404);
     }
     if (req.method !== 'POST') return out({ ok: false, error: 'bad request' }, 400);
@@ -581,9 +641,16 @@ export class Leaderboard implements DurableObject {
     const owner = typeof body?.owner === 'string' ? body.owner : '', net = typeof body?.net === 'string' ? body.net : '';
     if (!p.ok) return out({ ok: false, error: p.error }, 400);
     if (!owner) return out({ ok: false, error: 'bad request' }, 400);
-    if (net && !this.limiter.take(net)) return out({ ok: false, error: 'too many submissions, try again later' }, 429);
     const s = p.sub, now = Date.now();
-    const rows = this.track(s.map, s.course), board = rows.filter((r) => r.cls === s.cls);
+    const eventId = url.searchParams.get('event');
+    if (eventId !== null) {
+      const event = weeklyEventById(eventId);
+      if (!event || !weeklyOpen(event, now)) return out({ ok: false, error: 'this weekly event is closed to submissions' }, 409);
+      if (!weeklyMatch(event, s)) return out({ ok: false, error: 'this lap is for another course or drone class' }, 400);
+      if (!replay) return out({ ok: false, error: 'a lap is posted with its replay' }, 400);
+    }
+    if (net && !this.limiter.take(net)) return out({ ok: false, error: 'too many submissions, try again later' }, 429);
+    const rows = this.track(s.map, s.course, eventId ?? ''), board = rows.filter((r) => r.cls === s.cls);
     const d = decide(board, s, owner, net, now);
     if (d.kind === 'network') return out({ ok: false, error: 'too many entries from your network on this board' }, 429);
     if (d.kind === 'unranked') return out({ ok: true, stored: false, reason: 'unranked', entries: ranked(board, s.cls).map(toPublic) });
@@ -595,12 +662,12 @@ export class Leaderboard implements DurableObject {
     // the pilot's slower entry (and its replay) makes way for the new one: a new id, never reused
     // (AUTOINCREMENT), so GET /leaderboard/:id/replay can be cached
     if (d.update !== null) this.remove(d.update);
-    const id = Number(this.sql.exec('INSERT INTO laps (initials, lap_ms, splits, summary, at, net, map, course, cls, owner) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
-      s.initials, s.lapMs, JSON.stringify(s.splitsMs), s.summary, now, net, s.map, s.course, s.cls, owner).toArray()[0].id);
+    const id = Number(this.sql.exec('INSERT INTO laps (initials, lap_ms, splits, summary, at, net, map, course, cls, owner, event) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
+      s.initials, s.lapMs, JSON.stringify(s.splitsMs), s.summary, now, net, s.map, s.course, s.cls, owner, eventId ?? '').toArray()[0].id);
     // (a BLOB is bound as an ArrayBuffer of exactly its bytes)
     if (replay) this.sql.exec('INSERT OR REPLACE INTO replays (lap_id, data, bytes) VALUES (?, ?, ?)', id, replay.slice().buffer, replay.length);
     for (const e of d.evict) this.remove(e);
-    const list = ranked(this.track(s.map, s.course), s.cls);
+    const list = ranked(this.track(s.map, s.course, eventId ?? ''), s.cls);
     // removed: for the Worker (it drops their replays from the edge cache), never sent to clients
     return out({ ok: true, stored: true, id, rank: rankOf(list, id), entries: list.map(toPublic), removed: [...(d.update !== null ? [d.update] : []), ...d.evict] });
   }

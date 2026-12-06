@@ -29,6 +29,7 @@ export const MIN_LAP_FLOOR_MS = 2_000;
 export const TRACKS: Readonly<Record<string, { gates: number; pathM: number }>> = Object.freeze({
   field: { gates: 13, pathM: 307 },
   'quarry-loop': { gates: 8, pathM: 238.7 },
+  'switchback-garage': { gates: 11, pathM: 127.4 },
   // training maps
   gym: { gates: 8, pathM: 53.5 },
   'practice:spec': { gates: 10, pathM: 252.8 },

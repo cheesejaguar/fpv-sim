@@ -7,7 +7,7 @@ import { BATTERIES, ESCS, FCS, FRAMES, MOTORS, PROPS, VIDEO } from '../data/cata
 import { AIRFRAMES } from '../data/airframes';
 import { hasMap } from '../maps/maps';
 import { isUserMapId } from '../net/protocol';
-import { DEFAULT_VIEW, ViewSettings } from '../ui/settingsPanel';
+import { DEFAULT_VIEW, type ViewSettings } from './viewSettings';
 import { DEFAULT_SETTINGS, SimSettings } from '../worker/shared';
 
 export const KEYS = {
@@ -16,6 +16,7 @@ export const KEYS = {
   view: 'fpv-view',
   /** the pilot's own (non-preset) build, kept while a preset is flown */
   specMine: 'fpv-spec-mine',
+  garage: 'fpv-garage',
   newGame: 'fpv-newgame',
   /** personal best lap per track + drone class */
   pbs: 'fpv-pbs',
@@ -49,8 +50,9 @@ export function readStored(key: string, kv: KV | null = local()): { v: number; d
   return { v: 0, data: raw };
 }
 
-export function save(key: string, data: unknown, kv: KV | null = local()): void {
-  try { kv?.setItem(key, JSON.stringify({ v: STORE_VERSION, data })); } catch { /* full or blocked: settings just don't persist */ }
+export function save(key: string, data: unknown, kv: KV | null = local()): boolean {
+  if (!kv) return false;
+  try { kv.setItem(key, JSON.stringify({ v: STORE_VERSION, data })); return true; } catch { return false; }
 }
 
 /** Read and validate; a value from an older format is re-saved validated, in the current one. */
@@ -130,7 +132,7 @@ const OVERRIDES: Record<string, Rule> = {
   kv: num(100, 100000), rmMohm: num(1, 5000), i0A: num(0, 50),
   propPitchIn: num(0.5, 15), propThrustScale: num(0.1, 5), propTorqueScale: num(0.1, 5),
   cdAScale: num(0.1, 10), irPerCellMohm: num(0.1, 500), capacityMah: num(50, 50000), cells: num(1, 16, true),
-  escCurrentLimitA: num(1, 500), auxPowerW: num(0, 200),
+  escCurrentLimitA: num(0, 500), auxPowerW: num(0, 200),
   frameFreqHz: num(10, 5000), vibrationScale: num(0, 50), propImbalance: num(0, 1e-3),
 };
 const overrides: Rule = (x) => {
@@ -162,7 +164,8 @@ export function parseSpec(raw: unknown): DroneSpec | null {
     motorTiltDeg: num(-30, 30),
     overrides,
   });
-  return { ...spec, ...apFields(raw) };
+  const unitSeed = Number.isInteger(raw.unitSeed) ? (raw.unitSeed as number) >>> 0 : undefined;
+  return { ...spec, ...apFields(raw), ...(unitSeed === undefined ? {} : { unitSeed }) };
 }
 
 /** The saved build, or `fallback` (the 65 mm whoop on first run) when it can't be used. */
