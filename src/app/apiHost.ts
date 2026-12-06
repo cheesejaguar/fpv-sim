@@ -15,6 +15,8 @@ export interface LiveDeps {
   ctx: AppCtx;
   applySim(s: SimSettings): void;
   applySpec(s: DroneSpec): void;
+  assertCanReset(): void;
+  waitForMap(): Promise<void>;
   /** respawn at the start, repaired (fullBattery: a fresh pack) */
   respawn(fullBattery: boolean): void;
   teleport(pos: V3, yawDeg: number): void;

@@ -7,32 +7,13 @@ import { SimSettings } from '../worker/shared';
 import { checkbox, el, onUnmount, section, select, slider } from './dom';
 import { isUserMapId } from '../net/protocol';
 import { userMapsRow } from './userMaps/entry';
-
-export interface ViewSettings {
-  osdFont: string;
-  renderScale: number;
-  cubeSize: number; // px per cube face; 0 = automatic from the video system (autoCubeSize)
-  displayCompMs: number;   // subtract the monitor/browser pipeline from the emulated latency
-  displayCompAuto: boolean; // estimate it from the measured frame interval instead
-  latencyOverrideMs: number; // 0 = from video system
-  audio: boolean; volume: number;
-  telemetry: boolean;
-  osd: boolean;
-  view: 'fpv' | 'chase' | 'los';
-  linkEffects: boolean;
-  highlightGate: boolean;  // make the next race gate glow
-  timeOfDay: TimeOfDay;    // 'map' = lit as the map was authored
-  goggleOverlay: boolean;  // the goggles' own signal / bitrate / DVR readout
-  beeperVolume: number;    // Betaflight's beeper and the DShot beacon, relative to the motors
-}
+import type { ViewSettings } from '../app/viewSettings';
+export { DEFAULT_VIEW, type ViewSettings } from '../app/viewSettings';
 
 export const TIMES_OF_DAY: { value: TimeOfDay; label: string }[] = [
   { value: 'map', label: 'As the map is set' }, { value: 'morning', label: 'Morning' }, { value: 'noon', label: 'Noon' },
   { value: 'golden', label: 'Golden hour' }, { value: 'dusk', label: 'Dusk' }, { value: 'night', label: 'Night' },
 ];
-
-// the training telemetry overlay is opt-in (H / D-pad down): new pilots see the OSD, not a wall of numbers
-export const DEFAULT_VIEW: ViewSettings = { osdFont: 'betaflight', renderScale: 1, cubeSize: 0, displayCompMs: 18, displayCompAuto: true, latencyOverrideMs: 0, audio: true, volume: 0.4, telemetry: false, osd: true, view: 'fpv', linkEffects: true, highlightGate: true, timeOfDay: 'map', goggleOverlay: true, beeperVolume: 0.6 };
 
 /** What the latency readout needs from the running app (no readout without it). */
 export interface LatencySource {

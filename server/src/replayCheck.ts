@@ -71,6 +71,7 @@ export async function checkReplay(bytes: Uint8Array, sub: Submission): Promise<R
   // the lap it says it is
   if (h.map !== sub.map || h.course !== sub.course || h.cls !== sub.cls) return fail('recorded on another track or drone class');
   if (h.timeScale !== 1) return fail('recorded in slow motion');
+  if (h.invalid) return fail('the recording is marked as an invalid lap');
   if (Math.round(h.lapMs) !== sub.lapMs || h.splitsMs.length !== sub.splitsMs.length || h.splitsMs.some((s, i) => Math.round(s) !== sub.splitsMs[i])) return fail('lap time or splits differ from the posted lap');
   // gate 0, every gate in order, gate 0 again: at the posted splits
   const passes = h.gates;
@@ -78,9 +79,9 @@ export async function checkReplay(bytes: Uint8Array, sub: Submission): Promise<R
   const expect = [0, ...sub.splitsMs.map((s) => s / 1000)];
   if (passes.some((p, i) => !near(p.t, expect[i], 0.0015))) return fail('gate times differ from the splits');
   // samples cover the lap, at a sane rate, without a long pre / post roll
-  const dt = 1 / h.rate, lap = sub.lapMs / 1000, tEnd = h.t0 + (h.n - 1) * dt;
+  const dt = 1 / h.rate, lap = passes[passes.length - 1].t, tEnd = h.t0 + (h.n - 1) * dt;
   if (h.rate < 25 || h.rate > 500) return fail('sample rate out of range');
-  if (h.t0 > 0 || h.t0 < -MAX_ROLL_S || tEnd < lap || tEnd > lap + MAX_ROLL_S) return fail('samples don’t cover the lap');
+  if (h.t0 > 0 || h.t0 < -MAX_ROLL_S || tEnd + 1e-9 < lap || tEnd > lap + MAX_ROLL_S) return fail('samples don’t cover the lap');
   let px: Float64Array, py: Float64Array, pz: Float64Array;
   try { ({ px, py, pz } = readColumns(opened, ['px', 'py', 'pz'], false).columns); } catch (e) { return fail((e as Error).message); }
   // (only the lap itself is checked: what happens in the pre / post roll doesn't count)

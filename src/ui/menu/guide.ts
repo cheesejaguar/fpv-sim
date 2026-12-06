@@ -3,25 +3,26 @@
 // the CLI and "diff all". Content is static (this file), so it is set as HTML.
 import { el } from '../dom';
 import { icon } from './icons';
+import { GUIDE_CHAPTERS, type GuideChapterId } from './guideProgress';
 
 export type GuideAction = 'fly' | 'bf' | 'controller' | 'builder' | 'sim';
-export interface Chapter { id: string; title: string; minutes: number; html: string; figure?: () => HTMLElement; actions?: { label: string; go: GuideAction }[] }
+export interface Chapter { id: GuideChapterId; title: string; minutes: number; html: string; figure?: () => HTMLElement; actions?: { label: string; go: GuideAction }[] }
 
 const tip = (s: string) => `<div class="gm-callout">${svg('info')}<p>${s}</p></div>`;
 const warn = (s: string) => `<div class="gm-callout warn">${svg('alert')}<p>${s}</p></div>`;
 const svg = (n: Parameters<typeof icon>[0]) => icon(n).outerHTML;
 
-export const CHAPTERS: Chapter[] = [
-  {
-    id: 'welcome', title: 'What Betaflight is', minutes: 2,
+const content: Record<GuideChapterId, Omit<Chapter, 'id'>> = {
+  welcome: {
+    title: 'What Betaflight is', minutes: 2,
     html: `<p>Betaflight is the open-source firmware that runs on the flight controller (FC) of almost every FPV quad. It reads the gyro thousands of times a second, compares how the quad is rotating with what your sticks ask for, and drives the four motors to close the gap.</p>
       <p>This simulator does not imitate Betaflight. It runs <b>the real Betaflight 4.5.5 firmware</b>, compiled to WebAssembly, against a physics model of your quad. Settings you change here behave the way they do on a real FC, and you can paste a real <code>diff all</code> in to fly your own tune.</p>
       <h4>What you'll learn</h4>
       <ol><li>Arming, and why Betaflight sometimes refuses to arm</li><li>Flight modes: Acro, Angle, Horizon and Turtle</li><li>Rates: how stick position becomes rotation speed</li><li>PIDs and filters, in plain words</li><li>Reading the OSD: battery, link quality and RSSI</li><li>The CLI and importing your own quad</li></ol>
       ${tip('Every chapter takes a couple of minutes. Use LB / RB (or Q / E) to move between chapters with a controller or keyboard.')}`,
   },
-  {
-    id: 'arming', title: 'Arming & the switches', minutes: 3,
+  arming: {
+    title: 'Arming & the switches', minutes: 3,
     html: `<p>A quad's motors only spin once it is <b>armed</b>. Betaflight arms when the <b>ARM</b> mode switch (AUX1 here) goes high, as long as no safety check is blocking it.</p>
       <table class="gm-table-lite"><thead><tr><th>Action</th><th>Xbox / Steam</th><th>PlayStation</th><th>Keyboard</th></tr></thead><tbody>
       <tr><td>Throttle (up / down)</td><td>Left stick ↕</td><td>Left stick ↕</td><td>W / S</td></tr>
@@ -52,8 +53,8 @@ export const CHAPTERS: Chapter[] = [
       ${warn('Treat every armed quad as live. On a real one, never arm with props on while it is close to you or on the bench.')}`,
     actions: [{ label: 'Controller setup', go: 'controller' }],
   },
-  {
-    id: 'modes', title: 'Flight modes', minutes: 3,
+  modes: {
+    title: 'Flight modes', minutes: 3,
     html: `<table class="gm-table-lite"><thead><tr><th>Mode</th><th>What the sticks do</th><th>Use it for</th></tr></thead><tbody>
       <tr><td><b>Acro</b> (rate)</td><td>The right stick commands <i>rotation speed</i>. Center the stick and the quad holds whatever angle it is at. It never levels itself.</td><td>Real FPV flying, racing and freestyle. Every pilot ends up here.</td></tr>
       <tr><td><b>Angle</b></td><td>The right stick commands <i>tilt angle</i> (limited, around 55°). Let go and it levels.</td><td>The first hover practice and line-of-sight flying.</td></tr>
@@ -64,8 +65,8 @@ export const CHAPTERS: Chapter[] = [
       <p>The OSD shows the active mode, for example <code>ACRO</code>, <code>ANGL</code> or <code>HOR</code>, and Betaflight warns <code>CRASH FLIP</code> while Turtle is on.</p>`,
     actions: [{ label: 'Fly a hover drill', go: 'fly' }],
   },
-  {
-    id: 'rates', title: 'Rates', minutes: 4,
+  rates: {
+    title: 'Rates', minutes: 4,
     html: `<p><b>Rates</b> turn stick deflection into a rotation speed in degrees per second. Betaflight 4.5 uses <b>Actual rates</b>, which have three numbers per axis:</p>
       <ul><li><b>Center sensitivity</b> (<code>roll_rc_rate</code>, stored in the CLI in steps of 10 °/s): how fast the quad turns for small stick moves near the center. Lower values give finer control.</li>
       <li><b>Max rate</b> (<code>roll_srate</code>, also in steps of 10 °/s): the rotation speed at full stick. 600–800 °/s is typical freestyle, 400–600 °/s is calmer.</li>
@@ -74,8 +75,8 @@ export const CHAPTERS: Chapter[] = [
     figure: rateExplorer,
     actions: [{ label: 'Open rates in Betaflight', go: 'bf' }],
   },
-  {
-    id: 'pids', title: 'PIDs, without the math', minutes: 4,
+  pids: {
+    title: 'PIDs, without the math', minutes: 4,
     html: `<p>Every gyro sample, Betaflight's PID controller computes the error, meaning how far the measured rotation is from the requested one, and corrects it with these terms:</p>
       <table class="gm-table-lite"><thead><tr><th>Term</th><th>Job</th><th>Too low</th><th>Too high</th></tr></thead><tbody>
       <tr><td><b>P</b></td><td>Pushes against the error now</td><td>Mushy, floaty, drifts in wind</td><td>Fast oscillation, buzzy after flips</td></tr>
@@ -87,8 +88,8 @@ export const CHAPTERS: Chapter[] = [
       <p>Related settings in the Betaflight tab: <b>TPA</b> lowers P and D at high throttle, <b>anti-gravity</b> boosts I during throttle punches, and <b>dynamic idle</b> keeps motors spinning fast enough to avoid desyncs.</p>`,
     actions: [{ label: 'Open PID tuning', go: 'bf' }],
   },
-  {
-    id: 'filters', title: 'Filters & noise', minutes: 3,
+  filters: {
+    title: 'Filters & noise', minutes: 3,
     html: `<p>Spinning props make the frame vibrate. The gyro sees that vibration as noise, the D term amplifies it, and the motors get hot. Betaflight filters it out before the PID controller sees it:</p>
       <ul><li><b>RPM filter</b>: uses bidirectional DShot motor telemetry to place a notch exactly on each motor's frequency and its harmonics. It is the most effective filter, and it is on by default here.</li>
       <li><b>Dynamic notch</b>: finds the strongest leftover peaks (frame resonance) and notches them.</li>
@@ -96,8 +97,8 @@ export const CHAPTERS: Chapter[] = [
       ${tip('Press F in flight to open the live noise spectrum. The orange trace is the raw gyro, the blue trace is what Betaflight filtered, and the yellow bands are your motor harmonics. Bend a prop in a crash and watch new peaks appear.')}`,
     actions: [{ label: 'Open filters', go: 'bf' }],
   },
-  {
-    id: 'osd', title: 'OSD, LQ & RSSI', minutes: 3,
+  osd: {
+    title: 'OSD, LQ & RSSI', minutes: 3,
     html: `<p>The OSD (on-screen display) is drawn by Betaflight itself into your video feed, using the same fonts and layout as in real goggles.</p>
       <table class="gm-table-lite"><thead><tr><th>Element</th><th>Meaning</th></tr></thead><tbody>
       <tr><td>Battery voltage</td><td>Pack voltage, which sags under throttle. Land at about 3.5 V per cell resting. Betaflight warns <code>LOW BATTERY</code> at 3.5 V per cell.</td></tr>
@@ -112,8 +113,8 @@ export const CHAPTERS: Chapter[] = [
       <p>Move OSD elements with the CLI using <code>set osd_&lt;element&gt;_pos</code>, or import a layout from your own quad's <code>diff all</code>.</p>`,
     actions: [{ label: 'Simulation settings', go: 'sim' }],
   },
-  {
-    id: 'cli', title: 'The CLI & your own quad', minutes: 3,
+  cli: {
+    title: 'The CLI & your own quad', minutes: 3,
     html: `<p>The <b>CLI</b> (command line interface) is Betaflight's text console. It is in the Betaflight tab of Settings. Commands you'll actually use:</p>
       <pre>get rc_rate            # search settings by name
 set roll_srate = 70    # change a value (×10 °/s)
@@ -129,8 +130,8 @@ exit                   # leave without saving</pre>
       <p>You can also go the other way: <b>Export sim diff all</b> gives you a tune you have dialed in here, to paste into a real quad.</p>`,
     actions: [{ label: 'Open the CLI', go: 'bf' }],
   },
-  {
-    id: 'first', title: 'Your first flight', minutes: 2,
+  first: {
+    title: 'Your first flight', minutes: 2,
     html: `<ol>
       <li><b>Pick a build.</b> A tiny whoop (New Game → Drone) is slow and forgiving. A 5" quad is the standard freestyle and racing class.</li>
       <li><b>Check the controller.</b> Move the sticks and confirm the stick preview (H) follows them. Throttle should rest at the bottom. No controller? The keyboard works for a first try: <kbd>W</kbd> / <kbd>S</kbd> throttle, <kbd>A</kbd> / <kbd>D</kbd> yaw, the arrow keys pitch and roll.</li>
@@ -141,7 +142,9 @@ exit                   # leave without saving</pre>
       ${tip('Ten minutes a day beats an hour a week. The sim models the hard parts honestly: battery sag, prop wash, video latency and link loss. Skills you build here carry over to a real quad.')}`,
     actions: [{ label: 'Fly now', go: 'fly' }],
   },
-];
+};
+
+export const CHAPTERS: Chapter[] = GUIDE_CHAPTERS.map((id) => ({ id, ...content[id] }));
 
 /** Interactive Betaflight "Actual" rates curve (same formula as the firmware's applyActualRates). */
 function rateExplorer(): HTMLElement {
@@ -191,7 +194,3 @@ function rateExplorer(): HTMLElement {
       sl('Center sensitivity', 'center', 10, 400, 5, ' °/s'), sl('Max rate', 'max', 100, 1800, 10, ' °/s'), sl('Expo', 'expo', 0, 100, 1, '')),
     el('figcaption', {}, out, ' Horizontal: stick deflection. Vertical: rotation rate in °/s.'));
 }
-
-const DONE_KEY = 'fpv-guide-done';
-export function guideDone(): Set<string> { try { return new Set(JSON.parse(localStorage.getItem(DONE_KEY) || '[]')); } catch { return new Set(); } }
-export function markDone(id: string) { const s = guideDone(); s.add(id); try { localStorage.setItem(DONE_KEY, JSON.stringify([...s])); } catch { /* ignore */ } }

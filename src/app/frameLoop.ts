@@ -10,9 +10,11 @@ import { autoCubeSize, bladeSolidity, mountVibration, propLook, SHUTTER_MAX } fr
 import { GoggleOverlay } from '../render/osdRenderer';
 import type { RemoteSound } from '../render/audio';
 import { TAG_LAYER } from '../render/remoteQuads';
+import { RaceGhostRenderer } from '../render/raceGhost';
+import type { RoomFlightOverlay } from '../ui/menu/roomActivity';
 import { newestTime, R, REC, sampleRing } from '../worker/shared';
 import type { AppCtx } from './context';
-import { dvrState } from './dvr';
+import { dvrState } from './dvrState';
 import { PRE_S } from './replayRecorder';
 
 export interface FrameLoopDeps {
@@ -23,6 +25,7 @@ export interface FrameLoopDeps {
   /** true while a menu screen covers the view (the picture behind it is dimmed): the title orbit
    *  and the spectator views are then redrawn at ~10 Hz only */
   dimmed?(): boolean;
+  openRoomMenu?(): void;
 }
 
 /** Minimum interval (ms) between redraws of the title orbit (~60 fps; with a 2 ms tolerance so a
@@ -63,6 +66,20 @@ function losMarker(): THREE.Sprite {
 
 export function startFrameLoop(ctx: AppCtx, deps: FrameLoopDeps) {
   const { renderer, sh, pilot } = ctx;
+  const raceGhost = new RaceGhostRenderer();
+  let roomOverlay: RoomFlightOverlay | null = null;
+  let roomOverlayLoading = false;
+  ctx.mp.listen(() => {
+    if (!ctx.mp.supportsHeats || roomOverlay || roomOverlayLoading) return;
+    roomOverlayLoading = true;
+    void import('../ui/menu/roomActivity').then(({ RoomFlightOverlay }) => {
+      roomOverlay = new RoomFlightOverlay(ctx.mp, deps.openRoomMenu);
+      renderer.domElement.parentElement?.append(roomOverlay.root);
+    }, () => ctx.log('The live room overlay could not load.')).finally(() => { roomOverlayLoading = false; });
+  });
+  const spectatedPos = new THREE.Vector3(), spectatedQuat = new THREE.Quaternion();
+  const spectatedPose = { at: 0, p: [0, 0, 0], q: [1, 0, 0, 0], r: [0, 0, 0, 0], a: 0, h: 0 };
+  let lastFollowed = 0, orbitSince = 0;
   const tmpQ = new THREE.Quaternion(), tmpV = new THREE.Vector3(), lensPos = new THREE.Vector3(), lensQ = new THREE.Quaternion();
   const mpRec = new Float64Array(REC), motionRec = new Float64Array(REC);
   // what the pilot hears: the newest state, every frame (rec holds the video-delayed pose on capture
@@ -198,17 +215,23 @@ export function startFrameLoop(ctx: AppCtx, deps: FrameLoopDeps) {
   const animate = (now: number) => {
     requestAnimationFrame(animate);
     // map builder: it draws its own scene with its own camera while the flight is paused
-    if (ctx.editor) { ctx.editor.frame(now); lastMode = 'build'; lastNow = now; return; }
+    if (ctx.editor) { if (roomOverlay) roomOverlay.root.hidden = true; ctx.editor.frame(now); lastMode = 'build'; lastNow = now; return; }
     ctx.replay?.frame(now);
     const rp = ctx.replay;
     const { view, build, link, fpv, osd, mp } = ctx, sceneB = ctx.scene, drone = ctx.drone;
     const dtFrame = Math.min(0.1, Math.max(0, (now - lastNow) / 1000)); lastNow = now;
     const backdrop = deps.backdrop();
+    const spectating = !rp && mp.spectating;
+    const followed = spectating ? mp.peers.get(mp.spectatorPilotId ?? -1) : undefined;
+    const remotePose = followed && mp.map === ctx.map.id ? mp.poseOf(followed, now, spectatedPose) : null;
+    drone.root.visible = !spectating;
+    roomOverlay?.update(now, !rp && !ctx.menuOpen, remotePose !== null);
     rec = rp ? replayRec : ctx.rec; stateAt = rp ? replayState : ringState;
     // a replay opened / closed, or playback jumped: the camera's frames start over
     if (!!rp !== wasReplay || (rp && rp.seq !== lastSeq)) { wasReplay = !!rp; lastSeq = rp?.seq ?? -1; lastCap = -Infinity; presentDue = true; }
     // multiplayer: publish our newest pose, place the other pilots before anything is rendered
-    if (mp.connected && mp.poseDue(now) && sampleRing(sh, newestTime(sh), mpRec)) {
+    if (mp.connected && mp.map === ctx.sim.mapId && ctx.mapReady && Atomics.load(sh.ctrl, 1) > ctx.mapRingHead &&
+      mp.poseDue(now) && sampleRing(sh, newestTime(sh), mpRec)) {
       const rr = mpRec;
       mp.sendPose(now, [rr[R.px], rr[R.py], rr[R.pz]], [rr[R.qw], rr[R.qx], rr[R.qy], rr[R.qz]],
         [rr[R.rpm0], rr[R.rpm1], rr[R.rpm2], rr[R.rpm3]], rr[R.armed] > 0.5, ctx.menuOpen); // paused: sent at a trickle, shown parked
@@ -235,11 +258,12 @@ export function startFrameLoop(ctx: AppCtx, deps: FrameLoopDeps) {
     // a replay in slow motion still gets a new picture every camera frame of wall time; paused, one at the playhead
     const per = rp ? (rp.playing ? period * Math.min(1, rp.speed) : 0) : period;
     const tCap = per > 0 ? Math.floor((head - lat) / per) * per : head;
-    sceneB.setGateHighlight(rp ? rp.nextGate : ctx.race.nextGate, view.highlightGate, now / 1000);
-    const mode = rp ? rp.cam : backdrop ? 'title' : view.view;
+    sceneB.setGateHighlight(rp ? rp.nextGate : ctx.race.nextGate, view.highlightGate && !spectating && (!!rp || !ctx.freestyleMode), now / 1000);
+    const mode = rp ? rp.cam : spectating ? (remotePose ? 'spectating' : 'title') : backdrop ? 'title' : view.view;
+    raceGhost.update(ctx, rp || backdrop || spectating ? null : mode === 'fpv' ? tCap : head);
     if (mode !== 'fpv') sceneB.hemi.intensity = sceneB.hemiBase; // spectators: true lighting
     if (mode !== lastMode) { presentDue = true; lastMode = mode; }
-    applyPixelRatio(mode === 'chase' || mode === 'los' || mode === 'orbit' ? Math.min(devicePixelRatio, 2) : 1);
+    applyPixelRatio(mode === 'chase' || mode === 'los' || mode === 'orbit' || mode === 'spectating' ? Math.min(devicePixelRatio, 2) : 1);
     const dimmed = !rp && (deps.dimmed?.() ?? false);
     if (mode === 'title') {
       if (backdropReady(now, dimmed ? DIMMED_MS : TITLE_MS) && poseAt(head)) {
@@ -252,6 +276,30 @@ export function startFrameLoop(ctx: AppCtx, deps: FrameLoopDeps) {
         renderer.shadowMap.needsUpdate = shadowsDue(now);
         renderer.setRenderTarget(null);
         renderer.render(sceneB.scene, orbitCam);
+      }
+    } else if (mode === 'spectating' && remotePose && followed) {
+      const switched = lastFollowed !== followed.info.id;
+      if (switched) { lastFollowed = followed.info.id; orbitSince = now; presentDue = true; }
+      if (!dimmed || backdropReady(now, DIMMED_MS)) {
+        const p = enuToThree(remotePose.p[0], remotePose.p[1], remotePose.p[2], spectatedPos);
+        const q = quatEnuToThree(remotePose.q[0], remotePose.q[1], remotePose.q[2], remotePose.q[3], spectatedQuat);
+        const cs = followed.info.frame === 'whoop' ? 0.45 : 1;
+        const orbiting = mp.spectatorCamera === 'orbit';
+        if (orbiting) {
+          const a = (reducedMotion.matches ? 0 : (now - orbitSince) * 0.00045) + 2.2;
+          tmpV.set(3.5 * cs * Math.cos(a), 1.25 * cs, 3.5 * cs * Math.sin(a));
+        } else {
+          tmpV.set(-1.6 * cs, 0.6 * cs, 0).applyQuaternion(tmpQ.setFromAxisAngle(Y_UP, yawOf(q)));
+        }
+        const cameraTarget = tmpV.add(p);
+        chaseCam.position.lerp(cameraTarget, switched ? 1 : 1 - Math.exp(-dtFrame / 0.1026));
+        chaseCam.lookAt(p);
+        const fov = orbiting ? 60 : 70;
+        if (chaseCam.fov !== fov) { chaseCam.fov = fov; chaseCam.updateProjectionMatrix(); }
+        aimSun(p, chaseCam.quaternion);
+        renderer.shadowMap.needsUpdate = shadowsDue(now);
+        renderer.setRenderTarget(null);
+        renderer.render(sceneB.scene, chaseCam);
       }
     } else if (mode === 'fpv') {
       // (frames only move forward: per-frame jitter must never re-capture an older pose)
@@ -389,20 +437,20 @@ export function startFrameLoop(ctx: AppCtx, deps: FrameLoopDeps) {
     // where the listener is: the pilot (FPV / line of sight) or the chase camera
     const ar = rp ? rec : sampleRing(sh, newestTime(sh), audioRec) ? audioRec : rec;
     const quad = { x: ar[R.px], y: ar[R.py], z: ar[R.pz] };
-    const earView = rp ? (rp.cam === 'orbit' ? 'chase' : rp.cam) : view.view, cam = earView === 'chase';
+    const earView = rp ? (rp.cam === 'orbit' ? 'chase' : rp.cam) : mode === 'spectating' ? 'chase' : view.view, cam = earView === 'chase';
     const cp = chaseCam.position, listener = cam ? { x: cp.x, y: -cp.z, z: cp.y } : { x: pilot.x, y: pilot.y, z: pilot.z };
     let fwd: { x: number; y: number; z: number };
     if (cam) { const f = chaseCam.getWorldDirection(tmpV); fwd = { x: f.x, y: -f.z, z: f.y }; }
     else { const n = Math.hypot(quad.x - pilot.x, quad.y - pilot.y, quad.z - pilot.z) || 1; fwd = { x: (quad.x - pilot.x) / n, y: (quad.y - pilot.y) / n, z: (quad.z - pilot.z) / n }; } // the pilot faces the quad
     const hearD = cam ? (rp?.cam === 'orbit' ? rp.orbit.dist : 2) : Math.hypot(ar[R.px] - pilot.x, ar[R.py] - pilot.y, ar[R.pz] - pilot.z);
     // Betaflight's own buzzer and DShot beacon (arming, RX loss, low battery, the beeper switch)
-    ctx.audio.update([ar[R.rpm0], ar[R.rpm1], ar[R.rpm2], ar[R.rpm3]].map(Math.abs), ar[R.ibus], build.info.components.prop.blades, build.info.components.motor.poles, hearD, ar[R.vrs], {
-      beeper: !rp && (ctx.tel?.beeper ?? false), beacon: !rp && (ctx.tel?.beacon ?? false), quad, quadVel: { x: ar[R.vx], y: ar[R.vy], z: ar[R.vz] },
+    ctx.audio.update(spectating ? [0, 0, 0, 0] : [ar[R.rpm0], ar[R.rpm1], ar[R.rpm2], ar[R.rpm3]].map(Math.abs), spectating ? 0 : ar[R.ibus], build.info.components.prop.blades, build.info.components.motor.poles, hearD, spectating ? 0 : ar[R.vrs], {
+      beeper: !rp && !spectating && (ctx.tel?.beeper ?? false), beacon: !rp && !spectating && (ctx.tel?.beacon ?? false), quad, quadVel: { x: ar[R.vx], y: ar[R.vy], z: ar[R.vz] },
       listener, listenerFwd: fwd, enclosed: 1 - skyOpen, view: earView,
     });
     // the other pilots' motors, from their newest pose (not over a replay)
-    if (mp.connected && rp) ctx.audio.updateRemote([], listener, fwd);
-    else if (mp.connected) {
+    if (!mp.connected || rp) ctx.audio.updateRemote([], listener, fwd);
+    else {
       const others: RemoteSound[] = [];
       // the pose the picture shows (interpolated, gone after 3 s of silence); a pilot in their menu
       // (paused) is silent, not stuck at their last rpm

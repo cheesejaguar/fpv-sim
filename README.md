@@ -135,14 +135,23 @@ arm, ease the throttle up.
 The sim opens on a title screen, with your quad orbiting on the launch pad behind it:
 - **Quick fly**: fly straight away on the current map, always on the easiest quad, the 65 mm 1S
   tiny whoop (your own build is kept and can be picked again under New game → Drone).
+- **Flight school**: set up your controller or keyboard, then practice hovering, turns, and a first
+  Whoop Gym lap. Each lesson has a demonstration, a measurable goal, and progress saved on this device.
 - **New game**: *Local* (pick a mode, map and drone) or *Multiplayer* (host or join a room).
-  Modes are free flight, race and hover drill. Race needs a map with gates (the FPV Grand Prix
+  Modes are free flight, race, scored freestyle and hover drill. Race needs a map with gates (the FPV Grand Prix
   Stadium, the Whoop Gym, the Practice Field, Night Session, Ridgeline, or a community race map);
   maps without gates can't be picked for it.
+- **Scored freestyle** starts a 60-second clock on takeoff. Clean rolls, flips, and marked gap
+  crossings earn points after a brief recovery. Link tricks within three seconds for a combo.
+  Contact, disarm, and reset break the combo. The scorecard shows every scored trick.
 - **Server browser**: public rooms.
 - **Leaderboard**: the fastest laps worldwide, by track and drone class, each one watchable as a
   replay (see [Global leaderboard](#global-leaderboard) and [Lap replays](#lap-replays)). Also in
   the pause menu, which also has **Replay last lap**.
+- **Weekly time trials**: fly the featured course and drone class, then return to the time trial
+  screen to post a replay-backed time. A new event opens Monday at 00:00 UTC. Unposted attempts
+  stay in the current browser session. Published results and replays are available in the archive.
+- **Garage**: save named builds, attach optional Betaflight tunes, and switch aircraft while disarmed.
 - **Settings**: Simulation, Controller, Betaflight (tuning, CLI, `diff all` import), Drone builder,
   Multiplayer relay, Blackbox, Training (drills with an adaptive curriculum) and Research
   (reproducible runs, camera datasets, scenario files, the control API). See
@@ -289,6 +298,10 @@ Pick a map in **Simulation → Map**:
 - **Freedoom MAP01, Hydroelectric Plant**: freestyle map built from the Freedoom level data.
 - **Community maps**: contributed map packages, listed with their author and license.
   - **Quarry Loop** (example, CC0): race loop in a gravel quarry.
+  - **Switchback Garage** (CC0): a three-level garage with an 11-gate race and four marked freestyle gaps.
+
+**Browse community maps** in New Game to filter race, freestyle, or whoop maps, favorite maps on
+this device, inspect courses, and launch a selected route directly.
 
 ### Your own maps
 
@@ -343,6 +356,10 @@ sliders. The derived panel shows:
 - Flight time and top speed.
 - Drag areas, frame mode and pack DCIR.
 
+Use **Save to Garage** in the builder to keep a draft. The Garage can capture the current
+Betaflight tune or attach a pasted `diff all` to a slot. Switching Betaflight builds backs up the
+current tune. Slots without a tune use the simulator's defaults for that build.
+
 **Data provenance:** manufacturer data is used where published. Winding resistance, rotor inertia,
 thermal constants and prop static calibration are engineering estimates consistent with public
 thrust-stand data; they are flagged in `src/data/catalog.ts`.
@@ -381,7 +398,7 @@ New game → **Multiplayer**: host a room, share the invite link (`?room=CODE`),
 Rooms are unlisted unless the host makes them public; **Server browser** on the title screen lists
 every public room with its map and pilot count, and refreshes every 10 seconds.
 
-- Up to 8 pilots per room.
+- Up to 8 pilots and 4 spectators per room on a relay that supports race heats.
 - A dropped connection reconnects by itself (5 tries over about 30 s) and rejoins the same room;
   pilots who open the menu stay in the room, parked.
 - Each pilot runs their own full simulation, physics and Betaflight; the room relay only shares
@@ -390,13 +407,18 @@ every public room with its map and pilot count, and refreshes every 10 seconds.
 - Quads pass through each other: there are no collisions between pilots.
 - The room flies one map. Changing it in *Simulation* switches everyone.
 - On the race course, a live leaderboard shows each pilot's laps and best lap.
+- On a map with gates, the host can open a ready check for a 1–10 lap heat. Once the racers are
+  ready, the relay starts a four-second countdown. The heat uses the default course and calm wind.
+  Pilots keep their race seat for up to 45 seconds after a dropped connection.
+- Join as a spectator or switch roles from the room menu. Pick a pilot to follow in chase or orbit
+  view and watch the live standings. Older relays support regular free flight.
 
 **Relay server.** The relay is a Cloudflare Worker with one Durable Object per room, in `server/`.
 Public rooms report to a single `Lobby` Durable Object, which serves the server browser at
 `GET /rooms`. A room reports when pilots join or leave and every 20 s while occupied, so entries
 that stop reporting expire after 60 s. `server/src/roomCore.ts` and `server/src/lobbyCore.ts` hold
 the logic, unit-tested in `tests/roomCore.test.ts` and `tests/lobby.test.ts`. It has:
-- message validation (protocol version 2), on the relay and again in the client;
+- message validation (protocol version 3), on the relay and again in the client;
 - a 1 KB message limit;
 - a 40 messages/s per-pilot rate limit, at most one map change per room every 5 s, and 12 sockets
   per room (8 pilots plus connections that haven't said hello within 10 s);
@@ -497,6 +519,9 @@ The header has the drone build, the map and course, the lap, the date and the ap
 replay of your personal best on each board is kept in your browser, and it is posted with the lap.
 - **Watch** a lap from the leaderboard, your own best from the board's *Your best* card (also
   offline, posted or not), or the last lap you flew (pause menu → **Replay last lap**, counted or not).
+- **Race this lap** launches a non-colliding ghost from a leaderboard replay or a saved personal
+  best. The ghost starts with you at the first gate. The HUD shows how far ahead or behind you are.
+  Open **Lap debrief** from the pause menu to replay the sector where you lost the most time.
 - **Open replay** on the leaderboard plays a `.fpvreplay` file; **Download** in the player saves one.
 
 The player covers the menu. The live sim stays paused behind it and resumes exactly as it was.

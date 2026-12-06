@@ -211,12 +211,14 @@ export class LiveBackend implements ApiBackend {
 
   /** Apply a scenario to the running game, then start its task. */
   private async reset(raw: unknown, seed?: number, pilot = false): Promise<Record<string, unknown>> {
+    this.deps.assertCanReset();
     const ctx = this.ctx;
     let ep: Episode | null = null;
     if (raw !== undefined) {
       // the scenario's map is loaded first: its spawns, actors and wind are checked and used
       const rawMap = (raw as { map?: { id?: unknown } } | null)?.map?.id, mapId = typeof rawMap === 'string' ? rawMap : 'field';
       if (hasMap(mapId)) await preloadMap(mapId).catch(() => { /* the map switch below reports it */ });
+      this.deps.assertCanReset();
       const facts = (id: string): MapFacts | null => { try { return mapFacts(MAPS[id]()); } catch { return null; } };
       const { scenario, errors } = parseScenario(raw, hasMap, facts);
       if (!scenario) throw new Error(`invalid scenario:\n  ${errors.join('\n  ')}`);
@@ -234,15 +236,13 @@ export class LiveBackend implements ApiBackend {
       }
       // the worker has the new drone (its firmware setup and reboot included) before the respawn below
       await this.deps.sync();
-      // the renderer follows the map once it has loaded
-      const t0 = performance.now();
-      while (ctx.map.id !== ep.mapId && performance.now() - t0 < 20000) await new Promise((r) => setTimeout(r, 50));
+      await this.deps.waitForMap();
       if (ctx.map.id !== ep.mapId) throw new Error(`map ${ep.mapId} did not load`);
       this.episode = ep;
       this.probeDirs = probeDirections(ep.probes);
     }
     ep ??= this.episode;
-    this.deps.fly();
+    this.deps.assertCanReset();
     this.deps.respawn(true);
     // the scenario's operational environment (or none), its clock starting with the episode
     if (raw !== undefined) this.deps.setOps(ep?.ops ?? null);
@@ -264,6 +264,7 @@ export class LiveBackend implements ApiBackend {
       this.lastTaskT = -1; this.ended = false;
       if (!this.taskTimer) this.taskTimer = setInterval(() => this.feedTask(), 10);
     }
+    this.deps.fly();
     return { obs: this.observe(), info: { seed: ep?.seed ?? null, episode: ep, reproducible: false }, vectorLabels: obsVectorLabels(this.probeDirs.length, ep?.observeActors) };
   }
 

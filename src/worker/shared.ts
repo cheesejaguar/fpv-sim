@@ -276,6 +276,7 @@ export type ToWorker =
   /** t0: sim time to start the clock at (a restarted worker continues the ring's timeline) */
   | { type: 'init'; sab: SharedArrayBuffer; spec: unknown; settings: SimSettings; t0?: number }
   | { type: 'spec'; spec: unknown }
+  | { type: 'garageApply'; id: number; spec: import('../builder/derive').DroneSpec; tune: string | null }
   | { type: 'settings'; settings: SimSettings }
   | { type: 'reset'; repair?: boolean; fullBattery?: boolean; at?: { x: number; y: number; z: number; yawDeg: number } }
   | { type: 'cli'; text: string }
@@ -371,6 +372,7 @@ export type FromWorker =
   | { type: 'opsEvent'; e: OpsEvent }
   | { type: 'cliOut'; text: string }
   | { type: 'cliBatchDone'; id: number; output: string }
+  | { type: 'garageApplied'; id: number; result: GarageApplyResult }
   | { type: 'built'; info: unknown }
   | { type: 'log'; text: string }
   | { type: 'gate'; gate: number; t: number }
@@ -383,7 +385,7 @@ export type FromWorker =
    * After every map load: `id` is the map the physics now flies, `requested` the one asked for;
    * ok = false: it failed and the worker fell back to `id`, so the renderer must follow.
    */
-  | { type: 'mapLoaded'; id: string; requested: string; ok: boolean; error?: string }
+  | { type: 'mapLoaded'; id: string; requested: string; courseId: string; spawnId: string; ringHead: number; ok: boolean; error?: string }
   /** the machine can't keep real time: the worker lowered the physics rate */
   | { type: 'overload'; simRate: number; physicsHz: number }
   | { type: 'bbl'; id: number; data: ArrayBuffer; sessions: number }
@@ -398,6 +400,8 @@ export type FromWorker =
   | { type: 'apResult'; id: number; ok: boolean; message: string }
   /** a practice point was kept (pos: where, ENU m; yawDeg: heading, armed then) or recalled; ok false: why not */
   | { type: 'practice'; op: 'mark' | 'recall'; ok: boolean; reason?: string; pos?: { x: number; y: number; z: number }; yawDeg?: number; armed?: boolean };
+
+export interface GarageApplyResult { ok: boolean; message: string; backup?: import('../bf/tunes').TuneBackup }
 
 /**
  * Gyro noise spectra computed in the worker (the 1 kHz state ring is too slow for this).

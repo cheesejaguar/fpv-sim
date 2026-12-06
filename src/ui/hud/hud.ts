@@ -6,6 +6,7 @@
 // Widgets are rebuilt only when what they show changes (the HUD is fed every frame), and laid out
 // again only when something that matters to the layout changed.
 import './hud.css';
+import { splitDelta, splitName, type GateComparison } from '../../app/raceGhost';
 import { el } from '../dom';
 import { CoachAdvice, adviceSig } from './coach';
 
@@ -18,11 +19,13 @@ export interface RaceInfo {
   lap: number; last: number; best: number; gate: number; gates: number; room?: string;
   board?: { name: string; color: string; lap: number; best: number; me: boolean }[];
   pb?: number; record?: { initials: string; lap: number; mine: boolean };
+  ghost?: { name: string; started: boolean; split: GateComparison | null };
 }
 export interface DrillInfo {
-  inBox: boolean; offBy: number; elapsed: number; score: number; best: number;
-  /** card title (default HOVER DRILL) and the attempt's length in s (default 30) */
+  inBox: boolean; offBy: number; elapsed: number; score: number; best?: number;
+  /** card title (default HOVER DRILL) and the progress bar total (default 30 s) */
   title?: string; total?: number;
+  checkpoints?: { passed: number; total: number };
 }
 
 type Edge = 'top' | 'bottom' | 'left' | 'right';
@@ -68,7 +71,7 @@ export class Hud {
   private keysBuiltSig = '';
   private keysNodes: HTMLElement[] = [];
   private raceSig = '';
-  private drillEls: { box: HTMLElement; score: HTMLElement; best: HTMLElement; gate: HTMLElement; bar: HTMLElement; barW: string; title: HTMLElement } | null = null;
+  private drillEls: { box: HTMLElement; score: HTMLElement; best: HTMLElement; gate: HTMLElement; bar: HTMLElement; barW: string; title: HTMLElement; layout: string } | null = null;
   private noticeList: HTMLElement[] = [];
   private telText = '';
   private telShape = '';
@@ -121,25 +124,43 @@ export class Hud {
 
   setVisible(v: boolean) { if (v !== this.visible) { this.visible = v; this.root.style.display = v ? '' : 'none'; if (v) this.relayout = true; } }
 
+  freestyle(seconds: number, points: number, detail: string) {
+    const sig = `freestyle|${seconds}|${points}|${detail}`;
+    if (sig !== this.raceSig) {
+      this.raceSig = sig;
+      this.drillEls = null;
+      this.raceEl.className = 'card race';
+      this.raceEl.replaceChildren(
+        el('div', { class: 'lap' }, el('span', { class: 'k' }, 'FREESTYLE'), el('span', { class: 'v sm' }, `${seconds} s`)),
+        el('dl', {}, el('dt', {}, 'Points'), el('dd', {}, String(points))),
+        ...(detail ? [el('div', { class: 'gate' }, detail)] : []));
+      this.w.race.dirty = true;
+    }
+    this.show('race', true);
+  }
+
   race(r: RaceInfo | null, d: DrillInfo | null, now = performance.now()) {
     if (d) {
       // the drill card is built once, then only its texts change (they tick 10+ times a second)
+      const layout = d.checkpoints ? 'waypoints' : d.best === undefined ? 'hold' : 'adaptive';
       let e = this.drillEls;
-      if (!e) {
+      if (!e || e.layout !== layout) {
         this.raceSig = '';
         const box = el('dd'), score = el('dd'), best = el('dd', { class: 'best' }), gate = el('div', { class: 'gate' }), bar = el('i'), title = el('span', { class: 'k' }, d.title ?? 'HOVER DRILL');
         this.raceEl.className = 'card race drill';
         this.raceEl.replaceChildren(
           el('div', { class: 'lap' }, title),
-          el('dl', {}, el('dt', {}, 'Box'), box, el('dt', {}, 'Score'), score, el('dt', {}, 'Best'), best),
+          el('dl', {}, el('dt', {}, d.checkpoints ? 'Marker' : 'Box'), box,
+            ...(layout === 'adaptive' ? [el('dt', {}, 'Score'), score, el('dt', {}, 'Best'), best] : [])),
           gate, el('div', { class: 'bar' }, bar));
-        e = this.drillEls = { box, score, best, gate, bar, barW: '', title };
+        e = this.drillEls = { box, score, best, gate, bar, barW: '', title, layout };
         this.w.race.dirty = true;
       }
       const boxCls = d.inBox ? 'inbox' : 'outbox';
       if (e.box.className !== boxCls) e.box.className = boxCls;
-      const grew = sized(e.box, d.inBox ? 'IN' : `+${d.offBy.toFixed(1)} m`) | sized(e.score, `${d.score.toFixed(0)} %`)
-        | sized(e.best, `${d.best.toFixed(0)} %`) | sized(e.gate, `${d.elapsed.toFixed(1)} / ${(d.total ?? 30).toFixed(0)} s`) | sized(e.title, d.title ?? 'HOVER DRILL');
+      const progress = d.checkpoints ? `${d.checkpoints.passed} / ${d.checkpoints.total} markers` : `${d.elapsed.toFixed(1)} / ${(d.total ?? 30).toFixed(0)} s`;
+      let grew = sized(e.box, d.inBox ? 'IN' : `+${d.offBy.toFixed(1)} m`) | sized(e.gate, progress) | sized(e.title, d.title ?? 'HOVER DRILL');
+      if (d.best !== undefined) grew |= sized(e.score, `${d.score.toFixed(0)} %`) | sized(e.best, `${d.best.toFixed(0)} %`);
       if (grew) this.w.race.dirty = true;
       const bw = `${Math.min(100, (d.elapsed / (d.total ?? 30)) * 100).toFixed(1)}%`;
       if (bw !== e.barW) { e.barW = bw; e.bar.style.width = bw; }
@@ -155,7 +176,8 @@ export class Hud {
     const t = (s: number) => (s > 0 && s < Infinity ? `${s.toFixed(2)} s` : '—');
     const board = r.board ?? [];
     const rec = r.record;
-    const sig = `r|${r.lap}|${t(r.last)}|${t(r.best)}|${r.gate}/${r.gates}|${r.room ?? ''}|${flash ?? ''}|${board.map((b) => `${b.name}${b.color}${b.lap}${t(b.best)}${b.me}`).join(',')}|${t(r.pb ?? 0)}|${rec ? `${rec.initials}${t(rec.lap)}${rec.mine}` : ''}`;
+    const ghost = r.ghost, split = ghost?.split;
+    const sig = `r|${r.lap}|${t(r.last)}|${t(r.best)}|${r.gate}/${r.gates}|${r.room ?? ''}|${flash ?? ''}|${board.map((b) => `${b.name}${b.color}${b.lap}${t(b.best)}${b.me}`).join(',')}|${t(r.pb ?? 0)}|${rec ? `${rec.initials}${t(rec.lap)}${rec.mine}` : ''}|${ghost?.name ?? ''}|${ghost?.started ?? false}|${split?.index ?? ''}|${split?.deltaMs ?? ''}`;
     if (sig !== this.raceSig) {
       this.raceSig = sig;
       this.w.race.dirty = true;
@@ -177,6 +199,10 @@ export class Hud {
           el('div', { class: 'gate' }, `Gate ${r.gate} / ${r.gates}`),
           el('div', { class: 'bar' }, el('i', { style: { width: `${(100 * (r.gate - 1)) / Math.max(1, r.gates)}%` } })),
         ];
+        if (ghost) kids.push(el('div', { class: 'ghost-split' },
+          el('span', { class: 'ghost-name' }, `Ghost · ${ghost.name}`),
+          split ? el('div', {}, splitName(split.index, r.gates), el('b', { class: split.deltaMs > 0 ? 'behind' : split.deltaMs < 0 ? 'ahead' : '' }, splitDelta(split.deltaMs)))
+            : el('div', {}, ghost.started ? 'Waiting for first split' : 'Cross the start gate')));
         if (list) kids.push(list);
         this.raceEl.replaceChildren(...kids);
       }

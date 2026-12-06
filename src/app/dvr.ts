@@ -3,9 +3,7 @@
 // V starts / stops it (not while typing or in the menus); stopping saves a .webm (.mp4 on browsers
 // whose MediaRecorder only does MP4). A small "REC ●" chip of its own shows while it runs.
 import type { AppCtx } from './context';
-
-/** Read by the goggle overlay (REC timer) and anything else that wants to show the DVR state. */
-export const dvrState = { recording: false, startedAt: 0 };
+import { dvrState } from './dvrState';
 
 export interface Dvr { toggle(): void; start(): boolean; stop(): void; readonly recording: boolean }
 
@@ -116,13 +114,6 @@ export function initDvr(ctx: AppCtx, parent: HTMLElement = document.body): Dvr {
     get recording() { return rec !== null; },
   };
 
-  window.addEventListener('keydown', (e) => {
-    if (e.code !== 'KeyV' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
-    const t = e.target as HTMLElement | null;
-    if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
-    if (ctx.menuOpen) return;
-    dvr.toggle();
-  });
   // closing the tab mid-recording still saves what was recorded
   window.addEventListener('pagehide', stop);
   return dvr;

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'vitest';
-import { HELLO_TIMEOUT_MS, MAP_COOLDOWN_MS, MAX_PLAYERS, MAX_SOCKETS, originAllowed, originPattern, PING, PONG, PROTOCOL, RoomCore, sanitizeName, sanitizeRoomName, Sock } from '../server/src/roomCore';
+import { HEAT_RECONNECT_MS, HELLO_TIMEOUT_MS, MAP_COOLDOWN_MS, MAX_PLAYERS, MAX_SOCKETS, originAllowed, originPattern, PING, PONG, PROTOCOL, RoomCore, sanitizeName, sanitizeRoomName, Sock } from '../server/src/roomCore';
+import { HEAT_COUNTDOWN_MS, HEAT_DURATION_MS } from '../src/net/protocol';
 import { blocked } from '../server/src/sanitize';
 
 class FakeSock implements Sock {
@@ -75,8 +76,15 @@ describe('RoomCore', () => {
     expect(socks[MAX_PLAYERS].last('bye')).toEqual({ t: 'bye', code: 4001, msg: 'room full' });
     expect(room.players().length).toBe(MAX_PLAYERS);
     const extra = new FakeSock();
-    expect(room.open(extra)).toBe(false);
+    expect(room.open(extra)).toBe(true); // the role is only known once this socket says hello
+    room.message(extra, hello('Another pilot'));
     expect(extra.closed?.code).toBe(4001);
+    const spectator = new FakeSock();
+    expect(room.open(spectator)).toBe(true);
+    room.message(spectator, hello('Watching', { v: PROTOCOL, role: 'spectator' }));
+    expect(spectator.last('welcome')).toMatchObject({ role: 'spectator' });
+    expect(spectator.last('welcome').players).toHaveLength(MAX_PLAYERS);
+    expect(room.players()).toHaveLength(MAX_PLAYERS);
   });
 
   test('sockets that never say hello are closed after 10 s', () => {
@@ -231,6 +239,138 @@ describe('RoomCore', () => {
     expect(a.last('pong')).toEqual({ t: 'pong', c: 1234.5 });
     room.message(a, PING);
     expect(a.sent[a.sent.length - 1]).toEqual(JSON.parse(PONG));
+  });
+
+  test('a heat locks the map, starts at the relay time, and orders results by completion', () => {
+    let now = 1000;
+    const room = new RoomCore(() => now, 'field');
+    const [a, b, old, watcher] = Array.from({ length: 4 }, () => new FakeSock());
+    const say = (s: FakeSock, t: string, fields: object = {}) => room.message(s, JSON.stringify({ t, ...fields }));
+    for (const s of [a, b, old, watcher]) room.open(s);
+    room.message(a, hello('A', { v: PROTOCOL }));
+    room.message(b, hello('B', { v: PROTOCOL }));
+    room.message(old, hello('Old', { v: 2 }));
+
+    say(b, 'heat_open', { map: 'field', laps: 2 }); // only the host can open a heat
+    say(a, 'heat_open', { map: 'bando', laps: 2 });
+    expect(a.last('heat').heat).toBeNull();
+    say(a, 'heat_open', { map: 'field', laps: 2 });
+    const id = a.last('heat').heat.id;
+    expect(a.last('heat').heat.racers.map((r: any) => r.name)).toEqual(['A', 'B']);
+    expect(old.last('heat')).toBeUndefined();
+    say(old, 'map', { map: 'bando' });
+    expect(old.last('map').map).toBe('field');
+    expect(room.map).toBe('field');
+
+    say(a, 'heat_ready', { id, ready: true });
+    say(b, 'heat_ready', { id: id - 1, ready: true });
+    expect(a.last('heat').heat.phase).toBe('ready');
+    say(b, 'heat_ready', { id, ready: true });
+    const startAt = now + HEAT_COUNTDOWN_MS;
+    expect(a.last('heat')).toMatchObject({ t: 'heat', now, heat: { phase: 'countdown', startAt, endAt: startAt + HEAT_DURATION_MS } });
+    expect(room.heatDeadline()).toBe(startAt);
+    say(a, 'heat_lap', { id, lap: 1, lastMs: 500 });
+    expect(a.last('heat').heat.racers[0].laps).toBe(0);
+
+    now = startAt + 10_000;
+    room.message(watcher, hello('Late', { v: PROTOCOL }));
+    expect(watcher.last('welcome').role).toBe('spectator');
+    expect(watcher.last('heat').heat.phase).toBe('running');
+    expect(old.all('join')).toHaveLength(0);
+    room.message(watcher, state(10));
+    say(watcher, 'lap', { lap: 5, last: 1, best: 1 });
+    say(watcher, 'heat_lap', { id, lap: 1, lastMs: 500 });
+    expect(a.last('s')).toBeUndefined();
+    expect(a.last('lap')).toBeUndefined();
+    expect(watcher.last('heat').heat.racers).toHaveLength(2);
+    room.message(a, state(12));
+    expect(watcher.last('s').p[0]).toBe(12);
+    say(b, 'heat_lap', { id, lap: 2, lastMs: 800 }); // cannot skip laps
+    say(b, 'heat_lap', { id, lap: 1, lastMs: 20_000 }); // cannot exceed the clock
+    expect(a.last('heat').heat.racers[0].laps).toBe(0);
+
+    say(b, 'heat_lap', { id, lap: 1, lastMs: 6200 });
+    say(b, 'heat_lap', { id, lap: 1, lastMs: 6200 }); // duplicate
+    now += 4000;
+    say(b, 'heat_lap', { id, lap: 2, lastMs: 7200 });
+    say(a, 'heat_lap', { id, lap: 1, lastMs: 3600 });
+    now += 1000;
+    say(a, 'heat_lap', { id, lap: 2, lastMs: 2400 });
+    expect(watcher.last('heat').heat).toMatchObject({ phase: 'finished', racers: [
+      { name: 'B', laps: 2, finishMs: 14_000, bestMs: 6200 }, { name: 'A', laps: 2, finishMs: 15_000, bestMs: 2400 },
+    ] });
+    say(watcher, 'role', { role: 'pilot' });
+    expect(watcher.last('role')).toEqual({ t: 'role', role: 'pilot' });
+    expect(old.last('join').player.name).toBe('Late');
+    expect(room.map).toBe('field');
+  });
+
+  test('heat attachments and storage preserve reconnect progress and expire unclaimed entries', () => {
+    let now = 1000, room = new RoomCore(() => now, 'field');
+    const [a, b, c] = Array.from({ length: 3 }, () => new FakeSock());
+    const resume = 'a'.repeat(32);
+    const enter = (s: FakeSock, name: string, token?: string) => {
+      room.open(s);
+      room.message(s, hello(name, { v: PROTOCOL, resume: token }));
+    };
+    const say = (s: FakeSock, t: string, extra: object = {}) => room.message(s, JSON.stringify({ t, ...extra }));
+    enter(a, 'A', resume); enter(b, 'B', 'b'.repeat(32)); enter(c, 'C');
+    say(a, 'heat_open', { map: 'field', laps: 2 });
+    const id = a.last('heat').heat.id;
+    for (const s of [a, b, c]) say(s, 'heat_ready', { id, ready: true });
+    now += HEAT_COUNTDOWN_MS + 5000;
+    say(a, 'heat_lap', { id, lap: 1, lastMs: 4000 });
+    room.close(a);
+    expect(b.last('heat').heat.racers[0]).toMatchObject({ name: 'A', laps: 1, connected: false });
+    expect(JSON.stringify(b.last('heat'))).not.toContain(resume); // resume credentials stay on the relay
+    const saved = JSON.parse(JSON.stringify(room.savedHeat()));
+    const attachments = [b, c].map((s) => room.state(s));
+    room = new RoomCore(() => now, 'field');
+    [b, c].forEach((s, i) => room.restore(s, attachments[i]));
+    room.restoreHeat(saved);
+
+    const stranger = new FakeSock();
+    enter(stranger, 'A', 'e'.repeat(32)); // matching callsign cannot claim the race entry
+    expect(stranger.last('welcome')).toMatchObject({ id: 4, role: 'spectator' });
+    const again = new FakeSock();
+    now += 2000;
+    enter(again, 'A', resume);
+    expect(again.last('welcome').id).toBe(1);
+    expect(again.last('heat').heat.racers[0]).toMatchObject({ name: 'A', laps: 1, connected: true });
+    say(again, 'heat_lap', { id, lap: 2, lastMs: 3000 });
+    room.close(b); room.close(c, true);
+    expect(again.last('heat').heat.racers.find((r: any) => r.name === 'C').dnf).toBe(true);
+    now += HEAT_RECONNECT_MS;
+    room.sweep();
+    expect(again.last('heat').heat).toMatchObject({ phase: 'finished', racers: [
+      { name: 'A', finishMs: 7000, dnf: false }, { name: 'B', dnf: true }, { name: 'C', dnf: true },
+    ] });
+  });
+
+  test('a racer can replace a half-dead socket when all room slots are occupied', () => {
+    const room = new RoomCore(() => 1000, 'field');
+    const sockets = Array.from({ length: MAX_SOCKETS }, () => new FakeSock());
+    const resume = 'a'.repeat(32);
+    const enter = (s: FakeSock, name: string, opts: object = {}) => {
+      expect(room.open(s)).toBe(true);
+      room.message(s, hello(name, { v: PROTOCOL, ...opts }));
+    };
+    const [host] = sockets;
+    enter(host, 'Ann', { resume });
+    sockets.slice(1, MAX_PLAYERS).forEach((s, i) => enter(s, `Pilot ${i}`));
+    sockets.slice(MAX_PLAYERS).forEach((s, i) => enter(s, `Watcher ${i}`, { role: 'spectator' }));
+    room.message(host, JSON.stringify({ t: 'heat_open', map: 'field', laps: 2 }));
+    const id = host.last('heat').heat.id;
+    for (const s of sockets.slice(0, MAX_PLAYERS)) room.message(s, JSON.stringify({ t: 'heat_ready', id, ready: true }));
+
+    const spectator = sockets[MAX_PLAYERS];
+    const replacement = new FakeSock();
+    enter(replacement, 'Ann', { resume });
+    expect(replacement.last('welcome')).toMatchObject({ id: 1 });
+    expect(host.last('bye')).toMatchObject({ code: 4003 });
+    expect(spectator.all('leave')).toEqual([]);
+    expect(spectator.last('heat').heat.racers[0]).toMatchObject({ id: 1, connected: true });
+    expect(room.size).toBe(MAX_SOCKETS);
   });
 
   test('the deployed allow-list (server/wrangler.toml) admits production, real preview URLs and the desktop build only', () => {

@@ -11,7 +11,7 @@ import { IdbKv, KvStore, MemoryKv } from '../worker/kv';
 import { KEYS, KV, load, PbRecord, PbTable, save, validClientId, validEntryIds, validInitials, validPbs } from './persist';
 
 /** A completed lap (all gates in order). invalid: why it doesn't count, or null. replay: its recording, once encoded. */
-export interface LapResult { map: string; course: string; cls: string; summary: string; lapMs: number; splitsMs: number[]; invalid: string | null; replay?: Promise<Uint8Array | null> }
+export interface LapResult { map: string; course: string; cls: string; summary: string; lapMs: number; splitsMs: number[]; date: number; invalid: string | null; replay?: Promise<Uint8Array | null> }
 /** A personal best waiting for the pilot's initials. prevMs: the best it beat (null: the first). replay: its recording (else the stored one). */
 export interface PendingPb { key: string; map: string; course: string; cls: string; summary: string; lapMs: number; splitsMs: number[]; prevMs: number | null; replay?: Promise<Uint8Array | null> }
 /** A personal best's replay as stored in IndexedDB (database fpv-sim-replays), by board key. */
@@ -43,10 +43,15 @@ export function courseOf(map: Pick<MapDef, 'gates' | 'courses'>): string {
  *  official play) and maps without a board keep local bests. */
 export const onBoard = (map: string, course: string) => !map.startsWith('local-') && !map.startsWith('u-') && hasTrack(map, course);
 
-function randomClient(): string {
+/** Stable browser identity shared by global and weekly boards. */
+export function leaderboardClientId(kv?: KV | null): string {
+  const existing = load(KEYS.lbClient, validClientId, kv);
+  if (existing) return existing;
   const b = new Uint8Array(16);
   crypto.getRandomValues(b);
-  return [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  const client = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  save(KEYS.lbClient, client, kv);
+  return client;
 }
 
 /** Prefill for the initials entry: the last ones used, else the first three letters of the callsign. */
@@ -69,12 +74,14 @@ export class LapBoard {
 
   /** personal-best replays by board key (IndexedDB; in memory where there is none) */
   private replays: KvStore;
+  private saving = new Map<string, { lapMs: number; replay: Promise<Uint8Array | null> }>();
+  /** Replays whose persistent write failed remain available for this page session. */
+  private unsaved = new Map<string, StoredReplay>();
 
   constructor(private kv?: KV | null, replays?: KvStore) {
     this.replays = replays ?? (typeof indexedDB !== 'undefined' ? new IdbKv(indexedDB, (why) => console.warn(`personal-best replays are not kept: ${why}`), 3000, 'fpv-sim-replays') : new MemoryKv());
     this.pbs = load(KEYS.pbs, validPbs, kv);
-    this.client = load(KEYS.lbClient, validClientId, kv);
-    if (!this.client) { this.client = randomClient(); save(KEYS.lbClient, this.client, kv); }
+    this.client = leaderboardClientId(kv);
     this.own = new Set(load(KEYS.lbMine, validEntryIds, kv));
   }
 
@@ -86,7 +93,7 @@ export class LapBoard {
   isMine(id: number): boolean { return this.own.has(id); }
 
   /** A lap was completed. Returns 'pb' (a new personal best), 'invalid' (faster, but it doesn't count) or null. */
-  onLap(l: LapResult, now = performance.now(), date = Date.now()): 'pb' | 'invalid' | null {
+  onLap(l: LapResult, now = performance.now()): 'pb' | 'invalid' | null {
     const key = pbKey(l.map, l.course, l.cls), prev = this.pbs[key];
     const lapMs = Math.round(l.lapMs);
     if (prev && prev.lapMs <= lapMs) return null;
@@ -95,10 +102,21 @@ export class LapBoard {
       return 'invalid';
     }
     const { splitsMs } = roundLap(l.lapMs, l.splitsMs); // (the last split rounded the same way as the lap)
-    this.pbs[key] = { lapMs, splitsMs, at: date, summary: l.summary };
+    const pb = this.pbs[key] = { lapMs, splitsMs, at: l.date, summary: l.summary };
     save(KEYS.pbs, this.pbs, this.kv);
-    // its replay replaces the board's stored one once encoded (if this is still the best by then)
-    void l.replay?.then((bytes) => { if (bytes && this.pbs[key]?.lapMs === lapMs) void this.replays.set(key, { lapMs, at: date, bytes } satisfies StoredReplay); }, () => {});
+    this.unsaved.delete(key);
+    // The best can be selected from the menu while its replay is still encoding or being saved.
+    if (l.replay) {
+      const replay = l.replay.then(async (bytes) => {
+        if (!bytes || this.pbs[key] !== pb) return null;
+        const stored = { lapMs, at: l.date, bytes };
+        if (!(await this.replays.set(key, stored).catch(() => false)) && this.pbs[key] === pb) this.unsaved.set(key, stored);
+        return bytes;
+      }, () => null);
+      const saving = { lapMs, replay };
+      this.saving.set(key, saving);
+      void replay.then(() => { if (this.saving.get(key) === saving) this.saving.delete(key); });
+    }
     const board = onBoard(l.map, l.course);
     if (board) this.pending = { key, map: l.map, course: l.course, cls: l.cls, summary: l.summary, lapMs, splitsMs, prevMs: prev?.lapMs ?? null, replay: l.replay };
     this.note = { kind: 'pb', lapMs, text: board ? 'Saved. Once you land you can post it to the leaderboard.' : 'Saved on this computer (this map has no global leaderboard).', until: now + NOTE_MS };
@@ -112,7 +130,9 @@ export class LapBoard {
   offer(map: string, course: string, cls: string): PendingPb | null {
     const key = pbKey(map, course, cls), pb = this.pbs[key];
     if (!pb || !onBoard(map, course) || pb.splitsMs.length === 0) return null;
-    this.pending = { key, map, course, cls, summary: pb.summary, lapMs: pb.lapMs, splitsMs: pb.splitsMs.slice(), prevMs: null };
+    const saving = this.saving.get(key);
+    this.pending = { key, map, course, cls, summary: pb.summary, lapMs: pb.lapMs, splitsMs: pb.splitsMs.slice(), prevMs: null,
+      replay: saving?.lapMs === pb.lapMs ? saving.replay : undefined };
     return this.pending;
   }
 
@@ -121,11 +141,14 @@ export class LapBoard {
   /** The stored replay of the pilot's best on a board (null: none, or only one of an older best). */
   async localReplay(map: string, course: string, cls: string): Promise<Uint8Array | null> {
     const key = pbKey(map, course, cls), pb = this.pbs[key];
-    return pb ? this.storedReplay(key, pb.lapMs) : null;
+    if (!pb) return null;
+    const saving = this.saving.get(key);
+    const bytes = saving?.lapMs === pb.lapMs ? await saving.replay : await this.storedReplay(key, pb.lapMs);
+    return this.pbs[key] === pb ? bytes : null;
   }
 
   private async storedReplay(key: string, lapMs: number): Promise<Uint8Array | null> {
-    const r = (await this.replays.get(key).catch(() => undefined)) as Partial<StoredReplay> | undefined;
+    const r = this.unsaved.get(key) ?? (await this.replays.get(key).catch(() => undefined)) as Partial<StoredReplay> | undefined;
     return r && r.lapMs === lapMs && r.bytes instanceof Uint8Array ? r.bytes : null;
   }
 

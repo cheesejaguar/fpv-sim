@@ -4,6 +4,7 @@
 import { beforeAll, describe, expect, test, vi } from 'vitest';
 import { Entry, ENTRY_TOP, entryView, LAP_MIME, LB_VERSION, packLap } from '../server/src/leaderboardCore';
 import { syntheticLap } from './helpers/replayLap';
+import { sqliteStorage } from './helpers/sqliteStorage';
 
 const CLIENT = '0123456789abcdef0123456789abcdef';
 const splits = (n: number, lapMs: number) => Array.from({ length: n }, (_, i) => Math.round(((i + 1) * lapMs) / n));
@@ -42,9 +43,7 @@ describe.skipIf(!sqlite)('Worker GET /leaderboard/entry/:id', () => {
   const ORIGIN = 'https://fpv-sim-gamma.vercel.app';
   function env() {
     const db = new sqlite.DatabaseSync(':memory:');
-    // (Cloudflare binds a BLOB as an ArrayBuffer; node:sqlite wants a typed array)
-    const sql = { exec: (q: string, ...b: unknown[]) => { const rows = db.prepare(q).all(...b.map((x) => (x instanceof ArrayBuffer ? new Uint8Array(x) : x))); return { toArray: () => rows }; } };
-    const obj = new mod.Leaderboard({ storage: { sql } }, {});
+    const obj = new mod.Leaderboard({ storage: sqliteStorage(db) }, {});
     let calls = 0;
     const stub = { fetch: (url: string, init?: RequestInit) => { calls++; return obj.fetch(new Request(url, init)); } };
     return { calls: () => calls, env: { LEADERBOARD: { idFromName: () => 'global', get: () => stub }, ALLOWED_ORIGINS: ORIGIN, IP_SALT: 'salt' } as any };

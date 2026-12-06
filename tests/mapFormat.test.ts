@@ -9,6 +9,8 @@ import { crc32, deflateRawSync } from 'node:zlib';
 import Ajv from 'ajv';
 import { describe, expect, test } from 'vitest';
 import { buildDrone, DEFAULT_SPEC } from '../src/builder/derive';
+import { gatePassed, openingCentre } from '../src/maps/gates';
+import { FREESTYLE_COURSE } from '../src/maps/library';
 import { BUDGETS, buildMapDef, glbTriangles, licenseError, loadMapPackage, MapFormatError, PackageSource, validateMapDoc } from '../src/maps/mapFormat';
 import { bandoMap, MAP_LIST } from '../src/maps/maps';
 import { BoxPrim, CylPrim, MAX_MAP_LIGHTS, PrimitiveWorld, spawnGroundZ, withCourse, withSpawn } from '../src/maps/world';
@@ -17,6 +19,7 @@ import { ContactHit, MATERIALS } from '../src/sim/contact';
 import { QuadSim } from '../src/sim/quad';
 import { WakeField } from '../src/sim/wake';
 import { DEFAULT_WIND, Wind } from '../src/sim/wind';
+import { flyLine, splineLine } from './helpers/course';
 
 const ROOT = new URL('../', import.meta.url);
 const pub = (p: string) => new URL(`../public/${p}`, import.meta.url);
@@ -46,7 +49,7 @@ async function errorsOf(src: PackageSource, opts = { strict: true }): Promise<st
 }
 
 describe('schema and loader agree', () => {
-  test.each(['maps/community/quarry-loop/map.json', 'maps/bando/map.json'])('%s is valid', (f) => {
+  test.each(['maps/community/quarry-loop/map.json', 'maps/community/switchback-garage/map.json', 'maps/bando/map.json'])('%s is valid', (f) => {
     const doc = JSON.parse(readFileSync(pub(f), 'utf8'));
     expect(schemaCheck(doc), JSON.stringify(schemaCheck.errors)).toBe(true);
     expect(() => validateMapDoc(doc)).not.toThrow();
@@ -230,6 +233,65 @@ describe('example community map: quarry-loop', async () => {
   });
 });
 
+describe('Switchback Garage', async () => {
+  const pkg = await loadMapPackage(dirSource(pub('maps/community/switchback-garage/')), { strict: true, folderId: 'switchback-garage', checkAssets: true });
+  const map = pkg.build();
+  const world = new PrimitiveWorld(map);
+  const hit: ContactHit = { depth: 0, nx: 0, ny: 0, nz: 0, material: MATERIALS.grass };
+  const relays = map.actors!.filter((actor) => actor.type === 'ground-station' && actor.link === 'both');
+  const sites = [map.pilot!, ...relays.map((relay) => relay.pos)];
+  const linkLoss = (p: typeof map.spawn.pos) => Math.min(...sites.map((s) => world.obstructionDb(s, p)));
+
+  test('ships a lightweight package with supported and unobstructed launch pads', () => {
+    expect(pkg.warnings).toEqual([]);
+    expect(map.prims.length).toBeLessThan(300);
+    expect(map.meshes ?? []).toHaveLength(0);
+    for (const spawn of [map, withSpawn(map, 'roof'), withSpawn(map, 'mid'), withCourse(map, FREESTYLE_COURSE)]) {
+      const { x, y } = spawn.spawn.pos, z = spawnGroundZ(spawn);
+      expect(world.sphere({ x, y, z: z + 0.04 }, 0.05, hit)).toBe(true);
+      for (let dz = 0.25; dz <= 2; dz += 0.1) {
+        expect(world.sphere({ x, y, z: z + dz }, 0.18, hit), `pad at ${x}, ${y}, ${z + dz}`).toBe(false);
+      }
+    }
+  });
+
+  test('can clear and count every race gate in order over a full lap', () => {
+    const line = splineLine([
+      [12,-7,1.48], [12,-5,1.55], [15,-3,1.9], [18,-6.8,2.6], [20.5,-6.7,2.5], [20.5,-5,2.665],
+      [20.5,1.5,3.96], [20.5,6,5.115], [20.5,10,5.8], [18.5,11.35,5.9], [13,11.35,5.85],
+      [-10,11.35,5.85], [-17.5,11.35,6.1], [-20.5,10,6.5], [-20.5,6,6.825], [-20.5,-6,9.46],
+      [-20.5,-10.7,10.2], [-16,-11,10.4], [-11,-11,10.45], [5,-8.8,10.45], [9,-10.6,10.55],
+      [12,-13.8,10.3], [12,-16,8.9], [12,-16.6,5.7], [12,-16.6,2.45], [12,-12.8,1.5], [12,-9,1.45],
+    ], 2);
+    const { touch, events } = flyLine(world, map.gates, line, 0.18);
+    expect(events).toHaveLength(22);
+    expect(touch).toBeNull();
+    const weak = line.filter((_, i) => i % 25 === 0).find((p) => linkLoss(p) >= 22);
+    expect(weak, weak && `${linkLoss(weak).toFixed(1)} dB obstruction`).toBeUndefined();
+  });
+
+  test('has four traversable directional gaps and a clear shaft through both decks', () => {
+    const { gates, spawn, pilot } = withCourse(map, FREESTYLE_COURSE);
+    const roof = withSpawn(map, 'roof');
+    expect(spawn).toEqual(roof.spawn);
+    expect(pilot).toEqual(roof.pilot);
+    expect(world.losLoss(pilot!, spawn.pos).hardDb).toBe(0);
+    expect(gates).toHaveLength(4);
+    for (const gate of gates) {
+      const centre = openingCentre(gate);
+      const point = (s: number) => gate.kind === 'dive' ? { ...centre, z: centre.z - s }
+        : { ...centre, x: centre.x - s * Math.sin(gate.yaw), y: centre.y + s * Math.cos(gate.yaw) };
+      expect(gatePassed(gate, point(-1), point(1))).toBe(true);
+      expect(gatePassed(gate, point(1), point(-1))).toBe(false);
+      for (let d = -1; d <= (gate.kind === 'dive' ? 6 : 1); d += 0.1) {
+        const p = point(d);
+        expect(world.sphere(p, 0.18, hit), `gap ${gate.id}, at ${d.toFixed(1)} m`).toBe(false);
+        expect(linkLoss(p), `link loss at gap ${gate.id}, at ${d.toFixed(1)} m`).toBeLessThan(22);
+      }
+    }
+  });
+});
+
 describe('zipped packages', () => {
   function zip(files: Record<string, Uint8Array>, deflate: boolean): Uint8Array {
     const parts: Buffer[] = [], central: Buffer[] = [];
@@ -273,8 +335,8 @@ describe('community index', () => {
     mkdirSync(join(dir, 'empty'));
     const { index, problems } = buildIndex(dir);
     expect(index.maps).toEqual([
-      { id: 'a-map', name: 'A', author: 'Y', license: 'CC0-1.0', version: '0.1.0' },
-      { id: 'b-map', name: 'B', author: 'X', license: 'MIT', version: '1.0.0', preview: 'maps/community/b-map/p.jpg' },
+      { id: 'a-map', name: 'A', author: 'Y', license: 'CC0-1.0', version: '0.1.0', courses: [] },
+      { id: 'b-map', name: 'B', author: 'X', license: 'MIT', version: '1.0.0', preview: 'maps/community/b-map/p.jpg', courses: [] },
     ]);
     expect(problems).toEqual(['empty/: no map.json', 'wrong/map.json: meta.id "other" must equal the folder name']);
   });

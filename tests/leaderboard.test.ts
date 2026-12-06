@@ -11,11 +11,15 @@ import {
   ranked, SubmitLimiter, SUBMITS_PER_WINDOW, TRACKS, unpackLap,
 } from '../server/src/leaderboardCore';
 import { TRACK_GATES } from '../server/src/trackGates';
+import { WEEKLY_EPOCH, WEEK_MS, weeklyEventAt } from '../server/src/weeklyCore';
 import { syntheticLap } from './helpers/replayLap';
+import { sqliteStorage } from './helpers/sqliteStorage';
 import { buildDrone, PRESETS } from '../src/builder/derive';
-import { CLASS_IDS, PRESET_CLASS } from '../src/builder/droneClass';
+import { CLASS_IDS, droneClass, PRESET_CLASS } from '../src/builder/droneClass';
 import { courseOf } from '../src/app/leaderboard';
+import { prepareRaceGhost } from '../src/app/raceGhost';
 import { openingCentre } from '../src/maps/gates';
+import { FREESTYLE_COURSE } from '../src/maps/library';
 import { loadMapPackage, PackageSource } from '../src/maps/mapFormat';
 import { MAP_LIST, MAPS } from '../src/maps/maps';
 import { GateDef, MapDef, withCourse } from '../src/maps/world';
@@ -153,11 +157,16 @@ async function builtInMaps(): Promise<MapDef[]> {
 describe('tracks match the maps', async () => {
   const maps = await builtInMaps();
   const courses = (m: MapDef) => m.courses ?? [];
+  const rankedRuns = (m: MapDef): Map<string, GateDef[]> => {
+    const runs = new Map(courses(m).filter((c) => c.id !== FREESTYLE_COURSE).map((c) => [`${m.id}:${c.id}`, c.gates]));
+    const defaultCourse = courseOf(m);
+    if (m.gates.length && defaultCourse !== FREESTYLE_COURSE) runs.set(defaultCourse ? `${m.id}:${defaultCourse}` : m.id, m.gates);
+    return runs;
+  };
 
-  test('every built-in map with gates (and every course) has a board, with the right gates and length', () => {
+  test('every timed built-in course has a board with the right gates and length', () => {
     for (const m of maps) {
-      const runs: [string, GateDef[]][] = courses(m).length ? courses(m).map((c) => [`${m.id}:${c.id}`, c.gates]) : m.gates.length ? [[m.id, m.gates]] : [];
-      for (const [key, gates] of runs) {
+      for (const [key, gates] of rankedRuns(m)) {
         expect(TRACKS[key], key).toBeDefined();
         expect(TRACKS[key].gates, key).toBe(gates.length);
         expect(Math.abs(TRACKS[key].pathM - pathM(gates)), key).toBeLessThan(0.5);
@@ -165,13 +174,29 @@ describe('tracks match the maps', async () => {
     }
   });
 
-  test('the course a map flies (default, or picked in Simulation → Course) is a board', () => {
+  test('the selected course resolves to its timed board or to freestyle scoring', () => {
     for (const m of maps) {
       if (m.gates.length) { const c = courseOf(m); expect(TRACKS[c ? `${m.id}:${c}` : m.id], m.id).toBeDefined(); }
       for (const c of courses(m)) {
         const flown = withCourse(m, c.id);
         expect(courseOf(flown), `${m.id}:${c.id}`).toBe(c.gates === m.gates ? courses(m).find((x) => x.gates === m.gates)!.id : c.id);
-        expect(TRACKS[`${m.id}:${courseOf(flown)}`], `${m.id}:${c.id}`).toBeDefined();
+        expect(hasTrack(m.id, courseOf(flown)), `${m.id}:${c.id}`).toBe(c.id !== FREESTYLE_COURSE);
+      }
+    }
+  });
+
+  test('weekly presets and courses resolve against the shipped maps, including the first replay ghost', async () => {
+    for (let week = 0; week < 20; week++) {
+      const event = weeklyEventAt(WEEKLY_EPOCH + week * WEEK_MS)!;
+      const map = withCourse(maps.find((m) => m.id === event.map)!, event.course);
+      const spec = PRESETS.find((preset) => droneClass(preset) === event.cls)!;
+      expect(courseOf(map)).toBe(event.course);
+      expect(map.gates.length).toBeGreaterThan(0);
+      expect(spec).toBeDefined();
+      if (week === 0) {
+        const lap = await syntheticLap(event.map, event.cls);
+        const ghost = await prepareRaceGhost(lap.replay, { ...lap, name: 'ACE' }, map, spec);
+        expect(ghost.track.header.gates.map((g) => g.id)).toEqual([...map.gates, map.gates[0]].map((g) => g.id));
       }
     }
   });
@@ -179,8 +204,7 @@ describe('tracks match the maps', async () => {
   test('the relay’s gate table (trackGates.ts) is each track’s gates (node scripts/build-track-gates.mjs)', () => {
     expect(Object.keys(TRACK_GATES).sort()).toEqual(Object.keys(TRACKS).sort());
     for (const m of maps) {
-      const runs: [string, GateDef[]][] = courses(m).length ? courses(m).map((c) => [`${m.id}:${c.id}`, c.gates]) : m.gates.length ? [[m.id, m.gates]] : [];
-      for (const [key, gates] of runs) {
+      for (const [key, gates] of rankedRuns(m)) {
         const t = TRACK_GATES[key];
         expect(t?.length, key).toBe(gates.length);
         gates.forEach((g, i) => {
@@ -242,15 +266,13 @@ beforeAll(async () => {
   mod = await import(/* @vite-ignore */ INDEX);
 });
 
-/** storage.sql over node:sqlite (exec(query, ...bindings).toArray(), as on Cloudflare). */
 function sqlStorage() {
   const db = new sqlite.DatabaseSync(':memory:');
-  // (Cloudflare binds a BLOB as an ArrayBuffer; node:sqlite wants a typed array)
-  return { db, sql: { exec: (q: string, ...b: unknown[]) => { const rows = db.prepare(q).all(...b.map((x) => (x instanceof ArrayBuffer ? new Uint8Array(x) : x))); return { toArray: () => rows }; } } };
+  return { db, storage: sqliteStorage(db) };
 }
 
 describe.skipIf(!sqlite)('Leaderboard Durable Object', () => {
-  const make = () => { const s = sqlStorage(); return { ...s, obj: new mod.Leaderboard({ storage: { sql: s.sql } }, {}) }; };
+  const make = () => { const s = sqlStorage(); return { ...s, obj: new mod.Leaderboard({ storage: s.storage }, {}) }; };
   const submit = (obj: any, raw: object, owner: string, net = 'aaaabbbbccccdddd', replay?: Uint8Array) => obj.fetch(new Request('https://board/submit', { method: 'POST', body: replay ? packLap(JSON.stringify({ raw, owner, net }), replay) : JSON.stringify({ raw, owner, net }) })).then((r: Response) => r.json());
   const replayOf = (obj: any, id: number) => obj.fetch(new Request(`https://board/replay?id=${id}`));
   const list = (obj: any, qs: string) => obj.fetch(new Request(`https://board/list?${qs}`)).then((r: Response) => r.json());
@@ -269,6 +291,17 @@ describe.skipIf(!sqlite)('Leaderboard Durable Object', () => {
     expect(JSON.stringify(l)).not.toContain('owner0001');
     expect((await list(obj, 'map=field&class=race5')).entries).toEqual([]);
     expect((await list(obj, 'map=field')).entries.length).toBe(2);
+  });
+
+  test('a failed replay write leaves the previous ranked lap and its replay intact', async () => {
+    const { obj, db } = make();
+    const replay = Uint8Array.of(1, 2, 3);
+    const previous = await submit(obj, lap({ lapMs: 30_000, splitsMs: splits(13, 30_000) }), 'owner0001', '', replay);
+    db.exec("CREATE TRIGGER replay_failure BEFORE INSERT ON replays BEGIN SELECT RAISE(ABORT, 'write failed'); END");
+    await expect(submit(obj, lap({ lapMs: 24_000 }), 'owner0001', '', Uint8Array.of(4))).rejects.toThrow('write failed');
+    expect((await list(obj, 'map=field&class=freestyle5')).entries).toMatchObject([{ id: previous.id, lapMs: 30_000, replay: true }]);
+    expect(new Uint8Array(await (await replayOf(obj, previous.id)).arrayBuffer())).toEqual(replay);
+    db.close();
   });
 
   test('refuses what the Worker would (checked again), deletes by id', async () => {
@@ -323,7 +356,7 @@ describe.skipIf(!sqlite)('Worker /leaderboard', () => {
   const ORIGIN = 'https://fpv-sim-gamma.vercel.app';
   function env(extra: Record<string, unknown> = {}) {
     const s = sqlStorage();
-    const obj = new mod.Leaderboard({ storage: { sql: s.sql } }, {});
+    const obj = new mod.Leaderboard({ storage: s.storage }, {});
     let calls = 0;
     const stub = { fetch: (url: string, init?: RequestInit) => { calls++; return obj.fetch(new Request(url, init)); } };
     return { db: s.db, calls: () => calls, env: { LEADERBOARD: { idFromName: () => 'global', get: () => stub }, ALLOWED_ORIGINS: `${ORIGIN},app://fpv-sim`, IP_SALT: 'salt', ...extra } as any };

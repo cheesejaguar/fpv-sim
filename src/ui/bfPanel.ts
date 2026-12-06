@@ -1,5 +1,6 @@
 // Betaflight tuning (reads/writes the real firmware's settings through its CLI) and a raw CLI console.
 import { cliErrors, planDiffImport, DiffPlan } from '../bf/diffImport';
+import { captureTune, cleanDiff, loadTuneBackup, saveTuneBackup } from '../bf/tunes';
 import { confirmDialog, el, onUnmount, section, setLeaveGuard, slider, uniqueId } from './dom';
 
 export interface BfBridge {
@@ -64,20 +65,10 @@ function actualRate(x: number, rc: number, max: number, expo: number) {
   return x * center + stick * expof;
 }
 
-/** The tune before the last "Apply to simulated FC" (its `diff all`), so the import can be undone. */
-const BACKUP_KEY = 'fpv-bf-backup';
-interface Backup { at: number; text: string }
-function loadBackup(): Backup | null { try { const s = localStorage.getItem(BACKUP_KEY); return s ? JSON.parse(s) : null; } catch { return null; } }
-
 /** `diff all` output -> config lines (no echo, comments, batch / defaults / save / exit). */
 export function diffConfigLines(text: string): string[] {
   return text.replace(/\r/g, '').split('\n').map((l) => l.trim())
     .filter((l) => l && !l.startsWith('#') && !/^(batch|defaults|save|exit|diff|Entering CLI|Leaving CLI|Rebooting)\b/i.test(l));
-}
-
-/** Clean `diff all` text for export / backup (drops the CLI's own chatter). */
-function cleanDiff(out: string): string {
-  return out.replace(/\r/g, '').split('\n').filter((l) => !/^# ?(diff all|exit|leaving CLI|Rebooting)/i.test(l) && !/^Entering CLI/.test(l)).join('\n');
 }
 
 export function bfPanel(bf: BfBridge, opts?: BfPanelOptions): HTMLElement {
@@ -224,9 +215,9 @@ function realQuadSection(bf: BfBridge, opts: BfPanelOptions, reload: () => Promi
   const restoreRow = el('div', { class: 'actions' });
   let plan: DiffPlan | null = null;
   const drawRestore = () => {
-    const b = loadBackup();
+    const b = loadTuneBackup();
     restoreRow.replaceChildren(...(b ? [el('button', { onclick: () => void restore() }, 'Restore backup…'),
-      el('span', { class: 'note' }, `Tune before the last import, saved ${new Date(b.at).toLocaleString()}.`)] : []));
+      el('span', { class: 'note' }, `Previous tune, saved ${new Date(b.at).toLocaleString()}.`)] : []));
   };
   const preview = () => {
     plan = planDiffImport(ta.value);
@@ -248,8 +239,10 @@ function realQuadSection(bf: BfBridge, opts: BfPanelOptions, reload: () => Promi
     const ok = await confirmDialog({ title: 'Apply this diff to the simulated FC?', body: `${p.apply.length} lines from your quad overwrite the simulated flight controller’s tune, rates, filters and OSD, then it saves and reboots. The current setup is backed up first, so you can restore it.`, ok: 'Back up and apply', cancel: 'Cancel' });
     if (!ok) return;
     report.append(el('p', { class: 'status' }, 'Backing up the current setup (diff all)…'));
-    const backup = cleanDiff(await bf.cliBatch(['diff all']));
-    if (diffConfigLines(backup).length) { try { localStorage.setItem(BACKUP_KEY, JSON.stringify({ at: Date.now(), text: backup } satisfies Backup)); } catch { /* storage full: apply anyway */ } }
+    let backup: string;
+    try { backup = await captureTune(bf); }
+    catch (error) { report.append(el('p', { class: 'warn' }, (error as Error).message)); return; }
+    const backedUp = saveTuneBackup({ at: Date.now(), text: backup, propsOut: opts.propsOut() });
     drawRestore();
     report.append(el('p', { class: 'status' }, 'Applying to the simulated flight controller…'));
     if (p.propsOut != null && p.propsOut !== opts.propsOut()) opts.setPropsOut(p.propsOut);
@@ -259,17 +252,18 @@ function realQuadSection(bf: BfBridge, opts: BfPanelOptions, reload: () => Promi
     report.replaceChildren(
       el('p', {}, `Applied ${p.apply.length} lines from your quad and saved. ${errs.length ? `${errs.length} line(s) were rejected by Betaflight 4.5.5:` : 'Betaflight accepted every line.'}`),
       errs.length ? el('pre', { class: 'diff-skip' }, errs.join('\n')) : '',
+      backedUp ? '' : el('p', { class: 'warn' }, 'Could not save a tune backup on this device.'),
       el('p', { class: 'note' }, 'Kept from the simulator: virtual sensors, receiver, motor poles/KV from the drone builder, and the controller mode mapping (AUX1 arm, AUX2 flight mode, AUX3 turtle).'),
     );
     await reload();
   };
   /** Put the backed-up tune back exactly: defaults, replay its diff, re-apply the sim hardware, save. */
   const restore = async () => {
-    const b = loadBackup();
+    const b = loadTuneBackup();
     if (!b) return;
     const ok = await confirmDialog({ title: 'Restore the backup?', body: `This replaces the simulated flight controller’s current settings with the tune saved ${new Date(b.at).toLocaleString()}, then saves and reboots it.`, ok: 'Restore backup', cancel: 'Cancel', danger: true });
     if (!ok) return;
-    const props = planDiffImport(b.text).propsOut ?? false; // yaw_motors_reversed is OFF unless the diff says so
+    const props = b.propsOut ?? planDiffImport(b.text).propsOut ?? false; // yaw_motors_reversed is OFF unless the diff says so
     if (props !== opts.propsOut()) opts.setPropsOut(props);
     report.replaceChildren(el('p', { class: 'status' }, 'Restoring the backup…'));
     const out = await bf.cliBatch(['defaults nosave', ...diffConfigLines(b.text), ...opts.hardwareCli(true, props), 'save']);

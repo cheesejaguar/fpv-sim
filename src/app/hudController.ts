@@ -137,8 +137,8 @@ export class HudController {
 
   update() {
     const ctx = this.ctx, hud = this.hud, rec = ctx.rec, view = ctx.view, input = ctx.input, tel = ctx.tel;
-    hud.setVisible(!ctx.menuOpen);
-    if (ctx.menuOpen) return;
+    hud.setVisible(!ctx.menuOpen && !ctx.mp.spectating);
+    if (ctx.menuOpen || ctx.mp.spectating) return;
     const now = performance.now();
     const head = newestTime(ctx.sh);
     sampleRing(ctx.sh, head, rec);
@@ -155,7 +155,10 @@ export class HudController {
     const vLost = view.view === 'fpv' && video.kind === 'digital' && (ctx.link.state.lost > 0 || ctx.link.state.freeze);
     if (vLost && this.lostSince < 0) this.lostSince = now; else if (!vLost) this.lostSince = -1;
     if (vLost && now - this.lostSince > 1200) notices.push(this.lostNotice);
-    if (!input.active && !armed) notices.push(touchOnly() ? this.touchNotice : this.padNotice);
+    if (!input.active && !armed) {
+      if (touchOnly()) notices.push(this.touchNotice);
+      else if (!ctx.trainingHud) notices.push(this.padNotice);
+    }
     if (input.blocked) notices.push(this.radioNotice);
     else if (input.active && input.profileFor(input.active).needsSetup && !armed) notices.push(this.setupNotice);
     if (ctx.audio.blocked) notices.push(this.soundChip);
@@ -196,7 +199,7 @@ export class HudController {
     hud.notices(notices);
     // key hints collapse to a single "menu" chip a few seconds after arming
     const hints = this.keyHints();
-    hud.keys(hints, this.armedSince >= 0 && now - this.armedSince > 3000);
+    hud.keys(hints, !!ctx.trainingHud || (this.armedSince >= 0 && now - this.armedSince > 3000));
     // arming coach: why Betaflight refuses to arm (and the fix), first-flight steps for new pilots
     hud.coach(!armed && tel && !ctx.fwStatus && (input.active || !touchOnly()) ? this.advice(tel, input.armed, this.coachGlyphs(hints)) : null);
     if (view.telemetry && tel) {
@@ -208,7 +211,13 @@ export class HudController {
       if (ch[0] !== d[0] || ch[1] !== d[1] || ch[2] !== d[2] || ch[3] !== d[3]) { d[0] = ch[0]; d[1] = ch[1]; d[2] = ch[2]; d[3] = ch[3]; this.sticks.draw(ch); }
     } else { this.telOn = false; this.sticksDrawn.fill(NaN); hud.tel(null); hud.sticks(false); }
     hud.spectrum(this.spectrum.shown);
-    hud.race(raceInfo(ctx), updateDrill(ctx, head, armed) ?? ctx.trainingHud?.() ?? null, now);
+    const freestyle = ctx.freestyle;
+    if (freestyle?.active) {
+      const trick = freestyle.lastTrick;
+      const detail = freestyle.waiting ? 'Take off to start' :
+        trick && freestyle.combo > 0 ? `${trick.trick} +${trick.points} · ${freestyle.combo}×` : '';
+      hud.freestyle(Math.ceil(freestyle.remaining), freestyle.points, detail);
+    } else hud.race(ctx.freestyleMode ? null : raceInfo(ctx), updateDrill(ctx, head, armed) ?? ctx.trainingHud?.() ?? null, now);
     // crash banner; haptic thump + impact sound on a new crash, scaled by impact speed ("Impact 12.3 m/s")
     const crash = tel?.crash ?? null;
     if (crash && this.crashUpper?.src !== crash) this.crashUpper = { src: crash, up: crash.toUpperCase() };

@@ -3,7 +3,7 @@
 // the plain geometry, the terrain evaluated exactly at the sphere.
 import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'vitest';
-import { bandoMap, MAPS, provideMapSource } from '../src/maps/maps';
+import { bandoMap, MAPS, preloadMap, provideMapSource } from '../src/maps/maps';
 import { BrushGrid, MapDef, Prim, PrimitiveWorld, spawnGroundZ } from '../src/maps/world';
 import { ContactHit, MATERIALS } from '../src/sim/contact';
 import { Rng, V3 } from '../src/sim/math';
@@ -167,8 +167,9 @@ describe('PrimitiveWorld.sphere matches a brute-force reference', () => {
     expect(hits).toBeGreaterThan(5000);
   }, 30000);
 
-  test('brush grid (quake-dm3) agrees with a single-cell brush list', () => {
+  test('brush grid (quake-dm3) agrees with a single-cell brush list', async () => {
     provideMapSource('quake-dm3', readFileSync(new URL('../public/maps/quake/dm3.map', import.meta.url), 'latin1'));
+    await preloadMap('quake-dm3');
     const m = MAPS['quake-dm3'](), w = new PrimitiveWorld(m), all = new BrushGrid(1e6), rng = new Rng(3);
     for (const b of w.brushes.list) all.insert(b);
     let hits = 0;

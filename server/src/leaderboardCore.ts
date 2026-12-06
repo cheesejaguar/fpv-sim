@@ -29,6 +29,7 @@ export const MIN_LAP_FLOOR_MS = 2_000;
 export const TRACKS: Readonly<Record<string, { gates: number; pathM: number }>> = Object.freeze({
   field: { gates: 13, pathM: 307 },
   'quarry-loop': { gates: 8, pathM: 238.7 },
+  'switchback-garage': { gates: 11, pathM: 127.4 },
   // training maps
   gym: { gates: 8, pathM: 53.5 },
   'practice:spec': { gates: 10, pathM: 252.8 },
@@ -113,6 +114,16 @@ export type Parsed = { ok: true; sub: Submission } | { ok: false; error: string 
 
 const int = (v: unknown, lo: number, hi: number): v is number => Number.isInteger(v) && (v as number) >= lo && (v as number) <= hi;
 
+/** The board's timing rules, also used when selecting a weekly lap to post. */
+export function parseLapTime(track: string, cls: string, lapMs: unknown, splitsMs: unknown): { lapMs: number; splitsMs: number[] } | { error: string } {
+  if (!int(lapMs, 1, MAX_LAP_MS)) return { error: 'bad lap time' };
+  if (lapMs < minLapMs(track, cls)) return { error: 'lap time not plausible for this track and drone' };
+  if (!Array.isArray(splitsMs) || splitsMs.length !== TRACKS[track].gates || !splitsMs.every((s) => int(s, 1, MAX_LAP_MS))) return { error: 'need one split per gate' };
+  for (let i = 0, prev = 0; i < splitsMs.length; prev = splitsMs[i], i++) if (splitsMs[i] - prev < MIN_SPLIT_MS) return { error: 'splits out of order' };
+  if (splitsMs[splitsMs.length - 1] !== lapMs) return { error: 'splits do not add up to the lap' };
+  return { lapMs, splitsMs: splitsMs.slice() };
+}
+
 /**
  * Check a posted lap: a board's track and a known class, arcade initials, time scale 1, a lap no
  * faster than the class can fly that track, and one split per gate that add up to the lap. The
@@ -132,15 +143,10 @@ export function parseSubmission(raw: unknown): Parsed {
   const cls = r.class;
   if (!initialsAllowed(r.initials)) return fail('initials must be three letters A-Z');
   if (r.timeScale !== 1) return fail('only laps at time scale 1 count');
-  if (!int(r.lapMs, 1, MAX_LAP_MS)) return fail('bad lap time');
-  const lapMs = r.lapMs;
-  if (lapMs < minLapMs(track, cls)) return fail('lap time not plausible for this track and drone');
-  const splits = r.splitsMs, gates = TRACKS[track].gates;
-  if (!Array.isArray(splits) || splits.length !== gates || !splits.every((s) => int(s, 1, MAX_LAP_MS))) return fail('need one split per gate');
-  for (let i = 0, prev = 0; i < splits.length; prev = splits[i], i++) if (splits[i] - prev < MIN_SPLIT_MS) return fail('splits out of order');
-  if (splits[splits.length - 1] !== lapMs) return fail('splits do not add up to the lap');
+  const time = parseLapTime(track, cls, r.lapMs, r.splitsMs);
+  if ('error' in time) return fail(time.error);
   const summary = cls === CUSTOM ? (typeof r.summary === 'string' && CUSTOM_SUMMARY_RE.test(r.summary) ? r.summary : 'Custom') : CLASSES[cls].name;
-  return { ok: true, sub: { map, course: course as string, cls, initials: r.initials as string, lapMs, splitsMs: splits.slice(), summary, client: r.client } };
+  return { ok: true, sub: { map, course: course as string, cls, initials: r.initials as string, ...time, summary, client: r.client } };
 }
 
 // ---------------------------------------------------------------------------------------------

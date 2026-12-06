@@ -4,7 +4,7 @@
 // so the lighting has something to vary over. Doom levels (doomMap.ts) reuse this with their own
 // texture manifest and a fixed light level per face (the sector's).
 import * as THREE from 'three';
-import { QuakeFace, QuakeLevel, TEXTURES } from '../maps/quakeMap';
+import type { QuakeFace, QuakeLevel } from '../maps/quakeMap';
 import { BrushGrid, BrushPrim, MapDef } from '../maps/world';
 
 const GRID = 2;            // lighting subdivision (m)
@@ -83,7 +83,7 @@ export function buildQuakeGeometry(level: QuakeLevel, brushes: BrushPrim[]): Qua
     return c;
   };
 
-  const textures = level.textures ?? TEXTURES;
+  const textures = level.textures;
   const groups = new Map<string, { tex: string; kind: QuakeFace['kind']; pos: number[]; uv: number[]; col: number[] }>();
   for (const f of level.faces) {
     const tx = textures[f.tex];
@@ -142,7 +142,7 @@ export function addQuakeLevel(scene: THREE.Scene, map: MapDef): { dispose(): voi
   const out: { dispose(): void }[] = [];
   const loader = new THREE.TextureLoader();
   const brushes = map.prims.filter((p): p is BrushPrim => p.kind === 'brush');
-  const textures = level.textures ?? TEXTURES;
+  const textures = level.textures;
   for (const g of buildQuakeGeometry(level, brushes)) {
     const file = textures[g.tex].file;
     const tex = loader.load(level.textureUrl ? level.textureUrl(file) : base + file);

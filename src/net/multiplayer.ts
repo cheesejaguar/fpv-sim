@@ -4,9 +4,10 @@
 // when the sender sampled them (see addPose), which hides network jitter. There are no physical
 // collisions between pilots (ghost-style flying). A dropped connection is retried with backoff.
 import { multiplayerUrl } from './config';
-import { isLocalMapId, MAP_ID_RE, parseRelay, PeerInfo, PING, PROTOCOL, RelayMsg, versionNote } from './protocol';
+import { HEAT_DURATION_MS, HEAT_PROTOCOL, isLocalMapId, MAP_ID_RE, MAX_HEAT_LAPS, parseRelay, PeerInfo, PING, PROTOCOL, RelayMsg, RoomRole, versionNote } from './protocol';
+import type { HeatState } from './protocol';
 
-export type { PeerInfo } from './protocol';
+export type { HeatRacer, HeatState, PeerInfo, RoomRole } from './protocol';
 /** r: rpm per motor (Betaflight order); h: 1 while that pilot is paused (menu open) */
 export interface PeerPose { at: number; p: number[]; q: number[]; r: number[]; a: number; h: number }
 interface PeerClock { off: number; min: number; prev: number; win: number }
@@ -14,7 +15,7 @@ export interface Peer { info: PeerInfo; poses: PeerPose[]; lap?: { lap: number; 
 export type MpStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'error';
 /** Why the last join / connection ended (the menu offers Retry). */
 export type MpFailure = 'full' | 'busy' | 'unreachable' | 'timeout' | 'lost' | 'config' | null;
-export interface JoinInfo { name: string; color: string; frame: string; map: string; room?: { name: string; public: boolean } }
+export interface JoinInfo { name: string; color: string; frame: string; map: string; room?: { name: string; public: boolean }; role?: RoomRole }
 
 /** Minimal WebSocket surface (the browser's, or a fake in tests). */
 export interface WsLike {
@@ -65,10 +66,15 @@ export class MultiplayerClient {
   readonly maxAttempts = RECONNECT_DELAYS_MS.length;
   /** the relay's protocol version (from welcome; 1 = a relay from before versions) */
   relayV = 0;
+  heat: HeatState | null = null;
+  heatHost: number | null = null;
+  role: RoomRole = 'pilot';
+  spectatorPilotId: number | null = null;
+  spectatorCamera: 'chase' | 'orbit' = 'chase';
   onMap: ((map: string) => void) | null = null;
   /** Listeners for roster / status / map / lap changes; a listener returning false is removed. */
   private listeners = new Set<() => boolean | void>();
-  listen(fn: () => boolean | void) { this.listeners.add(fn); }
+  listen(fn: () => boolean | void) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   private changed() { for (const fn of [...this.listeners]) if (fn() === false) this.listeners.delete(fn); }
   private ws: WsLike | null = null;
   private live = false;        // the current socket got its welcome
@@ -81,10 +87,14 @@ export class MultiplayerClient {
   private lastA = true;
   private heldAt = -1;
   private pingAt: number | null = null; // when the outstanding ping went out (one at a time: the pong has no id)
+  private heatClockAt: number | null = null;
+  private heatClock: { offset: number; rtt: number; at: number } | null = null;
+  private heatSnapshot = false; // this socket has confirmed the current heat
+  private pendingHeatLaps: { id: number; lap: number; lastMs: number; sentAt: number | null }[] = [];
   private pingTimer: ReturnType<typeof setInterval> | undefined;
   private attemptTimer: ReturnType<typeof setTimeout> | undefined;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
-  private joined: { code: string; me: JoinInfo } | null = null;
+  private joined: { code: string; me: JoinInfo; resume: string } | null = null;
   private deps: Required<MpDeps>;
 
   constructor(deps: MpDeps = {}) {
@@ -94,13 +104,34 @@ export class MultiplayerClient {
   get connected() { return this.status === 'connected'; }
   /** in a room or trying to be */
   get active() { return this.status === 'connecting' || this.status === 'connected' || this.status === 'reconnecting'; }
+  get supportsHeats() { return this.connected && this.relayV >= HEAT_PROTOCOL; }
+  get spectating() { return this.role === 'spectator' && this.active; }
+  get myHeatRacer() { return this.connected && !this.heatSnapshot ? undefined : this.heat?.racers.find((r) => r.id === this.myId); }
+  get mapLocked() { return this.active && this.heat !== null && this.heat.phase !== 'finished'; }
+  get spectatorPilots() { return [...this.peers.values()].filter((p) => p.info.role !== 'spectator'); }
+
+  heatStartInMs(now = this.deps.now()): number | null {
+    if (this.heat?.startAt == null || !this.heatClock) return null;
+    return this.heat.startAt - (now + this.heatClock.offset);
+  }
+
+  heatPhase(now = this.deps.now()): HeatState['phase'] | null {
+    const h = this.heat;
+    if (!h || h.phase !== 'countdown') return h?.phase ?? null;
+    return (this.heatStartInMs(now) ?? Infinity) <= 0 ? 'running' : 'countdown';
+  }
 
   /** room: optional description, applied only if we are the first pilot in (the host). */
-  join(code: string, me: JoinInfo): void {
+  join(code: string, me: JoinInfo): void { this.startJoin(code, me); }
+
+  private startJoin(code: string, me: JoinInfo, resume?: string) {
     this.teardown();
     this.peers.clear();
     this.room = code.toUpperCase();
-    this.joined = { code: this.room, me: { ...me } };
+    if (!resume) { this.clearHeat(); this.map = null; this.spectatorPilotId = null; }
+    resume ??= Array.from(crypto.getRandomValues(new Uint8Array(16)), (x) => x.toString(16).padStart(2, '0')).join('');
+    this.joined = { code: this.room, me: { ...me }, resume };
+    this.role = me.role ?? 'pilot';
     this.welcomed = false; this.attempt = 0; this.myId = 0; this.relayV = 0;
     this.error = ''; this.failure = null;
     if (!this.deps.url()) { this.fail('No multiplayer server is configured for this site.', 'config'); return; }
@@ -110,12 +141,14 @@ export class MultiplayerClient {
   }
 
   /** Try the last join again (after a failure). */
-  retry(): void { const j = this.joined; if (j) this.join(j.code, j.me); }
+  retry(): void { const j = this.joined; if (j) this.startJoin(j.code, j.me, j.resume); }
 
   leave(): void {
     this.teardown();
     this.peers.clear();
-    this.status = 'idle'; this.room = null; this.myId = 0; this.joined = null;
+    this.status = 'idle'; this.room = null; this.map = null; this.myId = 0; this.relayV = 0; this.joined = null;
+    this.role = 'pilot'; this.spectatorPilotId = null;
+    this.clearHeat();
     this.error = ''; this.failure = null; this.attempt = 0;
     this.changed();
   }
@@ -129,7 +162,7 @@ export class MultiplayerClient {
     clearInterval(this.pingTimer); clearTimeout(this.attemptTimer); clearTimeout(this.retryTimer);
     this.pingTimer = this.attemptTimer = this.retryTimer = undefined;
     const ws = this.ws;
-    this.ws = null; this.live = false; this.pingAt = null;
+    this.ws = null; this.live = false; this.pingAt = this.heatClockAt = null;
     if (ws) try { ws.close(1000, 'leave'); } catch { /* ignore */ }
   }
 
@@ -161,19 +194,24 @@ export class MultiplayerClient {
   }
 
   private hello() {
-    const me = this.joined!.me;
+    const { me, resume } = this.joined!;
     // a pilot's own from-disk maps ("local-…") are never shared with a room
-    const map = me.map && !isLocalMapId(me.map) && MAP_ID_RE.test(me.map) ? me.map : undefined;
-    return { t: 'hello', v: PROTOCOL, name: me.name, color: me.color, frame: me.frame, ...(map ? { map } : {}), ...(me.room ? { room: me.room } : {}) };
+    const spectator = me.role === 'spectator';
+    const map = !spectator && me.map && !isLocalMapId(me.map) && MAP_ID_RE.test(me.map) ? me.map : undefined;
+    return { t: 'hello', v: PROTOCOL, name: me.name, color: me.color, frame: me.frame, resume,
+      ...(map ? { map } : {}), ...(!spectator && me.room ? { room: me.room } : {}), ...(spectator ? { role: 'spectator' } : {}) };
   }
 
   /** The socket closed (or timed out). Retry with backoff only if this join had been welcomed. */
   private dropped(code: number, timedOut: boolean) {
     clearInterval(this.pingTimer); clearTimeout(this.attemptTimer);
     this.pingTimer = this.attemptTimer = undefined;
-    this.live = false; this.pingAt = null;
+    this.live = false; this.pingAt = this.heatClockAt = null;
     this.peers.clear();
+    this.pendingHeatLaps.forEach((lap) => { lap.sentAt = null; });
     if (code === 4001) return this.fail('That room is full (8 pilots).', 'full');
+    if (code === 4002) return this.fail('The spectator slots in that room are full.', 'full');
+    if (code === 4003) return this.fail('This room connection was resumed elsewhere.', 'lost');
     if (!this.welcomed) {
       if (code === 1013) return this.fail('That room is busy right now. Try again in a few seconds.', 'busy');
       return timedOut ? this.fail('The room server did not answer in time.', 'timeout') : this.fail('Could not reach the room server.', 'unreachable');
@@ -196,6 +234,7 @@ export class MultiplayerClient {
       this.dropped(1006, false);
       return;
     }
+    this.flushHeatLaps(now);
     if (this.pingAt !== null) return;
     this.pingAt = now;
     // v2 relays answer the fixed ping in the runtime; v1 relays need the client clock in it
@@ -207,34 +246,104 @@ export class MultiplayerClient {
     this.peers.set(p.id, { info: p, poses: [] });
   }
 
+  private clearHeat() {
+    this.heat = null; this.heatHost = null; this.heatClock = null; this.pendingHeatLaps = [];
+  }
+
+  private updateMap(map: string) {
+    if (this.map === map) return;
+    this.map = map;
+    // Poses and lap readings belong to the previous map until their next updates arrive.
+    for (const p of this.peers.values()) { p.poses.length = 0; p.lap = undefined; }
+  }
+
+  private syncHeatClock() {
+    if (!this.supportsHeats) return;
+    this.heatClockAt = this.deps.now();
+    this.send({ t: 'heat_clock', c: this.heatClockAt });
+  }
+
+  private pickSpectatorPilot() {
+    if (this.peers.get(this.spectatorPilotId ?? -1)?.info.role === 'spectator' || !this.peers.has(this.spectatorPilotId ?? -1)) {
+      this.spectatorPilotId = this.spectatorPilots[0]?.info.id ?? null;
+    }
+  }
+
   private handle(raw: unknown) {
     const m = parseRelay(raw);
     if (!m) return; // malformed, or a type we don't know
     const now = this.deps.now();
     switch (m.t) {
       case 'welcome': {
-        // a fresh roster every time: after a reconnect we have a new id and old peers may be gone
+        // A fresh roster every time. A returning heat entry can keep its relay id.
+        const wantsSpectator = this.joined?.me.role === 'spectator';
+        if (wantsSpectator && (m.v < HEAT_PROTOCOL || m.role !== 'spectator')) {
+          this.fail('This relay does not support spectators. Join as a pilot to fly here.', 'config');
+          return;
+        }
         clearTimeout(this.attemptTimer); clearInterval(this.pingTimer);
         this.attemptTimer = this.pingTimer = undefined;
         this.peers.clear();
         this.live = true; this.welcomed = true; this.attempt = 0;
         this.myId = m.id; this.relayV = m.v; this.status = 'connected'; this.error = ''; this.failure = null;
+        this.heatSnapshot = false;
+        if (!this.supportsHeats) this.clearHeat();
+        this.role = m.role ?? 'pilot';
         this.lastA = true; this.heldAt = -1; // (re)joined: the next pose goes out at once, still or not
         for (const p of m.players) this.addPeer(p);
+        this.pickSpectatorPilot();
         this.map = m.map;
         const me = this.joined?.me;
-        if (m.map && me && m.map !== me.map) { me.map = m.map; this.onMap?.(m.map); }
+        if (me) me.role = this.role;
+        if (m.map && me) { me.map = m.map; this.onMap?.(m.map); }
         this.pingAt = null;
         this.ping();
+        this.syncHeatClock();
         this.pingTimer = setInterval(() => this.ping(), PING_EVERY_MS);
         this.changed();
         break;
       }
-      case 'join': this.addPeer(m.player); this.changed(); break;
-      case 'leave': if (this.peers.delete(m.id)) this.changed(); break;
+      case 'join': this.addPeer(m.player); this.pickSpectatorPilot(); this.changed(); break;
+      case 'leave': if (this.peers.delete(m.id)) { this.pickSpectatorPilot(); this.changed(); } break;
+      case 'role':
+        if (!this.supportsHeats) break;
+        this.role = m.role;
+        if (this.joined) this.joined.me.role = m.role;
+        this.lastA = true; this.heldAt = -1;
+        this.error = '';
+        this.pickSpectatorPilot();
+        this.changed();
+        break;
+      case 'heat_clock': {
+        if (!this.supportsHeats || m.c !== this.heatClockAt) break;
+        this.heatClockAt = null;
+        const rtt = now - m.c;
+        if (rtt < 0 || rtt > 5000) break;
+        const last = this.heatClock;
+        if (!last || rtt <= last.rtt || now - last.at > 60_000) {
+          this.heatClock = { offset: m.now - (m.c + now) / 2, rtt, at: now };
+        }
+        break;
+      }
+      case 'heat': {
+        if (!this.supportsHeats) break;
+        this.heatSnapshot = true;
+        if (!this.heatClock) this.heatClock = { offset: m.now + this.latencyMs / 2 - now, rtt: Infinity, at: now };
+        const refresh = this.heat?.id !== m.heat?.id || this.heat?.phase !== m.heat?.phase;
+        this.heat = m.heat;
+        this.heatHost = m.host;
+        this.error = '';
+        const racer = this.myHeatRacer;
+        this.pendingHeatLaps = racer && !racer.dnf && racer.finishMs === null && (m.heat?.phase === 'running' || m.heat?.phase === 'countdown')
+          ? this.pendingHeatLaps.filter((lap) => lap.id === m.heat?.id && lap.lap > racer.laps) : [];
+        if (refresh) this.syncHeatClock();
+        this.changed();
+        this.flushHeatLaps();
+        break;
+      }
       case 's': { const peer = this.peers.get(m.id); if (peer) this.addPose(peer, m, now); break; }
       case 'map':
-        this.map = m.map;
+        this.updateMap(m.map);
         if (this.joined) this.joined.me.map = m.map;
         this.onMap?.(m.map);
         this.changed();
@@ -284,12 +393,12 @@ export class MultiplayerClient {
   private send(o: object) { this.sendRaw(JSON.stringify(o)); }
 
   /** A pose would be sent now (the 30 Hz rate allows it): the caller can skip sampling one otherwise. */
-  poseDue(now: number): boolean { return this.connected && now - this.lastSend >= 1000 / SEND_HZ; }
+  poseDue(now: number): boolean { return this.connected && !this.spectating && now - this.lastSend >= 1000 / SEND_HZ; }
 
   /** Send our pose (ENU position m, body->world quaternion w,x,y,z, rpm per motor or one mean, armed,
    *  paused = menu open); throttled to 30 Hz, 2 Hz while paused or disarmed and holding still. */
   sendPose(now: number, p: number[], q: number[], rpm: number | number[], armed: boolean, paused = false) {
-    if (!this.connected) return;
+    if (!this.connected || this.spectating) return;
     const since = now - this.lastSend;
     if (since < 1000 / SEND_HZ) return;
     const still = !paused && !armed && !this.lastA && this.samePose(p, q, rpm);
@@ -320,12 +429,74 @@ export class MultiplayerClient {
   }
 
   sendMap(map: string) {
+    if (this.spectating || this.mapLocked) return;
     if (this.joined) this.joined.me.map = map;
     if (isLocalMapId(map) || !MAP_ID_RE.test(map)) return; // a pilot's from-disk maps stay theirs
-    this.map = map;
+    this.updateMap(map);
     this.send({ t: 'map', map });
   }
-  sendLap(lap: number, last: number, best: number) { if (this.connected) this.send({ t: 'lap', lap, last, best: Number.isFinite(best) ? best : 0 }); }
+  sendLap(lap: number, last: number, best: number) {
+    if (this.connected && !this.spectating) this.send({ t: 'lap', lap, last, best: Number.isFinite(best) ? best : 0 });
+  }
+
+  openHeat(laps: number) {
+    if (!this.supportsHeats || this.heatHost !== this.myId || this.mapLocked || !this.map
+      || !Number.isInteger(laps) || laps < 1 || laps > MAX_HEAT_LAPS) return;
+    this.syncHeatClock();
+    this.send({ t: 'heat_open', map: this.map, laps });
+  }
+
+  clearHeatResults() {
+    if (this.supportsHeats && this.heat && this.heatHost === this.myId) this.send({ t: 'heat_clear', id: this.heat.id });
+  }
+
+  setHeatReady(ready: boolean) {
+    if (!this.supportsHeats || this.spectating || this.heat?.phase !== 'ready' || !this.myHeatRacer) return;
+    this.syncHeatClock();
+    this.send({ t: 'heat_ready', id: this.heat.id, ready });
+  }
+
+  forfeitHeat() {
+    if (this.supportsHeats && this.heat && this.myHeatRacer) this.send({ t: 'heat_forfeit', id: this.heat.id });
+  }
+
+  /** Submit one completed course lap, deduplicated by heat id / lap number across reconnects. */
+  sendHeatLap(lastSeconds: number, now = this.deps.now()) {
+    const h = this.heat, r = this.myHeatRacer;
+    if (!this.active || this.spectating || !h || !r || r.dnf || r.finishMs !== null || this.heatPhase(now) !== 'running') return;
+    const lastMs = Math.round(lastSeconds * 1000);
+    const lap = r.laps + this.pendingHeatLaps.length + 1;
+    if (!Number.isFinite(lastMs) || lastMs <= 0 || lastMs > HEAT_DURATION_MS || lap > h.laps) return;
+    this.pendingHeatLaps.push({ id: h.id, lap, lastMs, sentAt: null });
+    this.flushHeatLaps(now);
+  }
+
+  private flushHeatLaps(now = this.deps.now()) {
+    const lap = this.pendingHeatLaps[0];
+    // The countdown clock is an estimate. The relay only accepts laps once it confirms the start.
+    if (!lap || !this.supportsHeats || !this.heatSnapshot || this.spectating || this.heat?.phase !== 'running'
+      || lap.id !== this.heat.id || this.myHeatRacer?.laps !== lap.lap - 1
+      || (lap.sentAt !== null && now - lap.sentAt < PING_EVERY_MS)) return;
+    lap.sentAt = now;
+    this.send({ t: 'heat_lap', id: lap.id, lap: lap.lap, lastMs: lap.lastMs });
+  }
+
+  setRole(role: RoomRole) {
+    if (this.supportsHeats && this.role !== role) this.send({ t: 'role', role, ...(!this.map && this.joined ? { map: this.joined.me.map } : {}) });
+  }
+
+  selectSpectatorPilot(id: number) {
+    const peer = this.peers.get(id);
+    if (!peer || peer.info.role === 'spectator' || this.spectatorPilotId === id) return;
+    this.spectatorPilotId = id;
+    this.changed();
+  }
+
+  setSpectatorCamera(camera: 'chase' | 'orbit') {
+    if (this.spectatorCamera === camera) return;
+    this.spectatorCamera = camera;
+    this.changed();
+  }
 
   /** Interpolated pose of a peer at (now - delay); null if nothing received recently. Between two
    *  samples the result is written into `out` when one is given (a renderer calling this for every

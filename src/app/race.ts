@@ -7,7 +7,8 @@ import { loadPilot, PilotPrefs } from '../ui/multiplayerPanel';
 import { APP_COMMIT, APP_VERSION } from '../ui/menu/about';
 import { R } from '../worker/shared';
 import type { AppCtx } from './context';
-import { courseOf, roundLap } from './leaderboard';
+import { courseOf, roundLap, type LapResult } from './leaderboard';
+import { compareGate, compareLap, ghostMatches, type GateComparison, type PreparedRaceGhost } from './raceGhost';
 
 /**
  * lapStart: sim time (s) gate 0 was passed, -1 between laps. splits: sim time since lapStart at each
@@ -15,8 +16,23 @@ import { courseOf, roundLap } from './leaderboard';
  * from one with a pause or a slow simulation in it. lapScale: the time scale (one other than 1, if
  * seen at any gate). lapCls: the drone class it was started with.
  */
-export interface RaceState { lapStart: number; bestLap: number; lastLap: number; lapCount: number; nextGate: number; splits: number[]; lapWall: number; lapScale: number; lapCls: string }
-export const newRace = (): RaceState => ({ lapStart: -1, bestLap: Infinity, lastLap: 0, lapCount: 0, nextGate: 0, splits: [], lapWall: 0, lapScale: 1, lapCls: '' });
+export interface RaceState {
+  lapStart: number; bestLap: number; lastLap: number; lapCount: number; nextGate: number; splits: number[]; lapWall: number; lapScale: number; lapCls: string;
+  ghost: PreparedRaceGhost | null;
+  ghostStart: number | null;
+  ghostSplit: GateComparison | null;
+}
+export const newRace = (): RaceState => ({ lapStart: -1, bestLap: Infinity, lastLap: 0, lapCount: 0, nextGate: 0, splits: [], lapWall: 0, lapScale: 1, lapCls: '', ghost: null, ghostStart: null, ghostSplit: null });
+
+/** A reference started at this lap's gate 0 and still matches the live flight. */
+export function activeRaceGhost(ctx: AppCtx): PreparedRaceGhost | null {
+  const r = ctx.race;
+  if (r.ghostStart === null) return null;
+  if (r.ghost && r.ghostStart === r.lapStart && ghostMatches(r.ghost, ctx.map, ctx.spec)) return r.ghost;
+  r.ghostStart = null;
+  r.ghostSplit = null;
+  return null;
+}
 
 /** Real time may run this much (fraction + seconds) beyond the sim's own lap time (message timing). */
 const REALTIME_SLACK = 0.02, REALTIME_SLACK_S = 0.25;
@@ -38,49 +54,79 @@ export const newDrill = (): DrillState => ({ on: false, t0: 0, inside: 0, last: 
  * order, but a message sent before a respawn or map change can still arrive after it: a lap counts
  * only once every gate was passed in order since gate 0.
  */
-export function onGate(ctx: AppCtx, gate: number, t: number, wall = performance.now()) {
+export function onGate(ctx: AppCtx, gate: number, t: number, wall = performance.now()): LapResult | undefined {
   const r = ctx.race, gates = ctx.map.gates;
   const i = gates.findIndex((g) => g.id === gate);
-  if (i < 0) return; // not a gate of this map (sent before a map change)
+  if (i < 0 || !Number.isFinite(t) || t < 0) return;
+  if (r.lapStart >= 0 && t - r.lapStart <= (r.splits.at(-1) ?? 0)) return; // stale or repeated gate message
   const inOrder = i === r.nextGate;
   r.nextGate = (i + 1) % gates.length;
   const scale = ctx.sim.timeScale;
+  const ghost = activeRaceGhost(ctx);
   if (i !== 0) {
     if (r.lapStart < 0) return;
-    if (inOrder) { r.splits.push(t - r.lapStart); if (scale !== 1) r.lapScale = scale; }
-    else r.lapStart = -1; // a gate was skipped: this lap can't complete
+    if (inOrder) {
+      const end = t - r.lapStart;
+      if (ghost) r.ghostSplit = compareGate(ghost.track, i, r.splits[i - 2] ?? 0, end);
+      r.splits.push(end);
+      if (scale !== 1) r.lapScale = scale;
+    } else {
+      r.lapStart = -1; // a gate was skipped: this lap can't complete
+      r.ghostStart = null;
+      r.ghostSplit = null;
+    }
     return;
   }
-  if (r.lapStart >= 0 && inOrder && r.splits.length === gates.length - 1) {
+  let completed: LapResult | undefined;
+  r.ghostSplit = null;
+  const lapComplete = r.lapStart >= 0 && inOrder && r.splits.length === gates.length - 1;
+  if (lapComplete) {
     r.lastLap = t - r.lapStart; r.lapCount++; r.bestLap = Math.min(r.bestLap, r.lastLap);
+  }
+  if (lapComplete && !ctx.flightSchool) {
     ctx.mp.sendLap(r.lapCount, r.lastLap, r.bestLap);
     const cls = droneClass(ctx.spec), course = courseOf(ctx.map), summary = droneSummary(ctx.build);
     const timeScale = scale !== 1 ? scale : r.lapScale;
     const invalid = lapInvalid({ timeScale, simLap: r.lastLap, wallLap: (wall - r.lapWall) / 1000, clsAtStart: r.lapCls, cls });
-    const lapMs = r.lastLap * 1000, splitsMs = [...r.splits, r.lastLap].map((s) => s * 1000);
+    const splits = [...r.splits, r.lastLap];
+    const lapMs = r.lastLap * 1000, splitsMs = splits.map((s) => s * 1000);
+    const date = Date.now();
+    const comparison = ghost ? compareLap(ghost, splits) : undefined;
+    r.ghostSplit = comparison?.splits.at(-1) ?? null;
     // the lap's replay (encoded once its post-roll is in): every gate pass, in lap time
     const passes = [{ id: gates[0].id, t: 0 }, ...r.splits.map((s, k) => ({ id: gates[k + 1].id, t: s })), { id: gates[0].id, t: r.lastLap }];
     const replay = ctx.replays?.finishLap({
-      start: r.lapStart, gates: passes,
+      start: r.lapStart, gates: passes, comparison,
       meta: {
-        app: APP_VERSION, commit: APP_COMMIT || undefined, date: Date.now(), map: ctx.map.id, course, cls, summary, ...roundLap(lapMs, splitsMs),
+        app: APP_VERSION, commit: APP_COMMIT || undefined, date, map: ctx.map.id, course, cls, summary, ...roundLap(lapMs, splitsMs),
         // (an ArduPilot build's Lua scripts are not needed to play the lap back, and a few kB of them
         // pushed the header past the 16 kB readers accept: their names stay, their text does not)
         spec: ctx.spec.apScripts ? { ...ctx.spec, apScripts: Object.fromEntries(Object.keys(ctx.spec.apScripts).map((k) => [k, ''])) } : ctx.spec,
         timeScale, physicsHz: ctx.sim.physicsHz, wind: ctx.sim.wind, timeOfDay: ctx.view?.timeOfDay, invalid,
       },
     });
-    ctx.lb.onLap({ map: ctx.map.id, course, cls, summary, lapMs, splitsMs, invalid, replay });
+    completed = { map: ctx.map.id, course, cls, summary, lapMs, splitsMs, date, invalid, replay };
+    ctx.lb.onLap(completed, wall);
   }
   // gate 0 also starts the next lap
   r.lapStart = t; r.splits = []; r.lapWall = wall; r.lapScale = scale; r.lapCls = droneClass(ctx.spec);
+  r.ghostStart = r.ghost && ghostMatches(r.ghost, ctx.map, ctx.spec) ? t : null;
+  return completed;
 }
 
 /** The worker respawned the quad (reset key / map change): its gate counter restarts at gate 0. */
-export function onRespawn(ctx: AppCtx) { ctx.race.nextGate = 0; ctx.race.lapStart = -1; ctx.link.reset(); }
+export function onRespawn(ctx: AppCtx) {
+  const r = ctx.race;
+  r.nextGate = 0; r.lapStart = -1; r.ghostStart = null; r.ghostSplit = null;
+  ctx.link.reset();
+}
 
 /** A new map or session: lap history starts over. */
-export function resetLaps(ctx: AppCtx) { Object.assign(ctx.race, newRace()); }
+export function resetLaps(ctx: AppCtx) {
+  const ghost = ctx.race.ghost;
+  Object.assign(ctx.race, newRace());
+  if (ghost && ghostMatches(ghost, ctx.map, ctx.spec)) ctx.race.ghost = ghost;
+}
 
 export function toggleDrill(ctx: AppCtx, on = !ctx.drill.on) { Object.assign(ctx.drill, { on, t0: -1, inside: 0 }); }
 
@@ -127,5 +173,8 @@ export function raceInfo(ctx: AppCtx): RaceInfo | null {
     pb = mine ? mine.lapMs / 1000 : undefined;
     if (top) record = { initials: top.initials, lap: top.lapMs / 1000, mine: ctx.lb.isMine(top.id) };
   }
-  return { lap: r.lapCount, last: r.lastLap, best: r.bestLap, gate: r.nextGate + 1, gates, room: mp.connected ? mp.room ?? undefined : undefined, board, pb, record };
+  const started = r.ghostStart !== null && r.ghostStart === r.lapStart;
+  const ghost = r.ghost && ghostMatches(r.ghost, ctx.map, ctx.spec)
+    ? { name: r.ghost.source.name, started, split: started ? r.ghostSplit : null } : undefined;
+  return { lap: r.lapCount, last: r.lastLap, best: r.bestLap, gate: r.nextGate + 1, gates, room: mp.connected ? mp.room ?? undefined : undefined, board, pb, record, ghost };
 }

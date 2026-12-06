@@ -14,11 +14,12 @@ import type { RemoteQuads } from '../render/remoteQuads';
 import type { SceneBundle } from '../render/scene';
 import type { VideoLink } from '../render/videoLink';
 import type { Blackbox } from '../ui/blackbox';
-import type { ViewSettings } from '../ui/settingsPanel';
+import type { ViewSettings } from './viewSettings';
 import type { Shared, SimSettings, Telemetry, ToWorker } from '../worker/shared';
 import type { LapBoard } from './leaderboard';
 import type { DrillState, RaceState } from './race';
 import type { PracticeState } from './practice';
+import type { FreestyleRun } from './freestyle';
 import type { LapRecorder } from './replayRecorder';
 
 /**
@@ -70,6 +71,10 @@ export interface AppCtx {
   // world + quad (rebuilt on map / drone changes)
   build: DroneBuild;
   map: MapDef;
+  /** The renderer and worker have both installed the selected map, course and spawn. */
+  mapReady: boolean;
+  /** Room poses must come from a sample the worker wrote after installing the selected map. */
+  mapRingHead: number;
   world: PrimitiveWorld;
   scene: SceneBundle;
   drone: DroneModel;
@@ -99,12 +104,15 @@ export interface AppCtx {
   /** a training drill in progress: its HUD card (hover drills) and the marker to draw (ENU, m) */
   trainingHud?: () => import('../ui/hud/hud').DrillInfo | null;
   trainingTarget?: { x: number; y: number; z: number; radius: number } | null;
+  flightSchool?: boolean;
   /** called right after the FPV camera captured and presented a new frame (the dataset recorder) */
   onCameraFrame?: (f: CameraFrame) => void;
   /** where the pilot stands (ENU), for the video link, audio and line-of-sight view */
   pilot: { x: number; y: number; z: number };
   race: RaceState;
   drill: DrillState;
+  freestyle?: FreestyleRun;
+  freestyleMode?: boolean;
   /** personal bests + the global lap leaderboard */
   lb: LapBoard;
   /** records every timed lap for its replay */

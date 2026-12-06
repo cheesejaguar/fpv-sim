@@ -421,7 +421,11 @@ export function buildMapDef(doc: MapDocV1, assets: MapAssets, url: (path: string
     const cg = c.gates.map(gateDef);
     buildGatePrims(cg, prims, terrain);
     const sp = c.spawn ? spawns.find((s) => s.id === c.spawn) : undefined;
-    return { id: c.id, name: c.name, gates: cg, ...(sp && { spawn: { pos: { ...sp.pos }, yaw: sp.yaw, ...(sp.groundZ !== undefined && { groundZ: sp.groundZ }) } }) };
+    return {
+      id: c.id, name: c.name, gates: cg,
+      ...(sp && { spawn: { pos: { ...sp.pos }, yaw: sp.yaw, ...(sp.groundZ !== undefined && { groundZ: sp.groundZ }) } }),
+      ...(sp?.pilot && { pilot: { ...sp.pilot } }),
+    };
   });
   const paths = new Map((doc.paths ?? []).map((p) => [p.id, p]));
   const actors = (doc.actors ?? []).map((a) => actorDef(a, a.pos ? v3(a.pos) : v3(paths.get(a.path!)!.points[0])));

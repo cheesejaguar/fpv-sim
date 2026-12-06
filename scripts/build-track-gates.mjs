@@ -25,11 +25,12 @@ const r5 = (x) => Math.round(x * 1e5) / 1e5;
 /** What the pass test needs of a gate (ENU m / rad), rounded to 1 mm and 10 µrad. */
 const geom = (g) => ({ id: g.id, kind: g.kind, x: r3(g.c.x), y: r3(g.c.y), z: r3(g.c.z), yaw: r5(g.yaw), w: r3(g.width), h: r3(g.height) });
 
-const { mods: [maps, fmt, core], close } = await loadTs('src/maps/maps.ts', 'src/maps/mapFormat.ts', 'server/src/leaderboardCore.ts');
+const { mods: [maps, fmt, core, library], close } = await loadTs('src/maps/maps.ts', 'src/maps/mapFormat.ts', 'server/src/leaderboardCore.ts', 'src/maps/library.ts');
 try {
   const table = {};
   for (const key of Object.keys(core.TRACKS)) {
     const [id, course = ''] = key.split(':');
+    if (course === library.FREESTYLE_COURSE) throw new Error(`${key}: freestyle openings are scored individually`);
     const e = maps.MAP_LIST[id];
     if (!e) throw new Error(`${key}: no such map in this build`);
     const m = e.community ? (await fmt.loadMapPackage(dirSource(join(COMMUNITY, id)))).build(id) : maps.MAPS[id]();

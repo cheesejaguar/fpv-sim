@@ -3,13 +3,16 @@
 import { BATTERIES, ESCS, FCS, FRAMES, MOTORS, PROPS, VIDEO, byId } from '../data/catalog';
 import { AIRFRAMES, isAirframe } from '../data/airframes';
 import { buildDrone, DroneBuild, DroneSpec, PRESETS, Overrides, preloadPropTable } from '../builder/derive';
+import type { Garage } from '../app/garage';
 import { apBuilderSection } from './apBuilder';
 import { confirmDialog, el, kv, section, select, setLeaveGuard, slider } from './dom';
+import { garageSaveButton } from './garagePanel';
 
-export function builderPanel(getSpec: () => DroneSpec, apply: (s: DroneSpec) => void): HTMLElement {
+export function builderPanel(getSpec: () => DroneSpec, apply: (s: DroneSpec) => void, opts?: { garage: Garage }): HTMLElement {
   const root = el('div', { class: 'panel builder' });
   let spec: DroneSpec = structuredClone(getSpec());
   const info = el('div', { class: 'derived' });
+  const saved = el('span', { class: 'note', role: 'status' });
   let pending: number | undefined, seq = 0;
 
   const refreshInfo = () => {
@@ -116,6 +119,8 @@ export function builderPanel(getSpec: () => DroneSpec, apply: (s: DroneSpec) => 
         el('b', {}, spec.name), dirtyTag,
         el('span', { class: 'spacer' }),
         el('button', { class: 'primary', onclick: () => apply(structuredClone(spec)) }, 'Apply & respawn'),
+        opts ? garageSaveButton(opts.garage, () => spec, (slot) => { saved.textContent = `Saved ${slot.name}.`; }) : null,
+        opts ? saved : null,
         el('button', { onclick: () => { const n = nOverrides(); if (!n) return; void confirmDialog({ title: 'Reset all overrides?', body: `Your ${n} slider override${n === 1 ? '' : 's'} go back to the components’ own data.`, ok: 'Reset overrides', cancel: 'Cancel', danger: true }).then((ok) => { if (ok) { spec.overrides = {}; render(); } }); } }, 'Reset overrides'),
         el('button', { onclick: () => { const blob = new Blob([JSON.stringify(spec, null, 2)], { type: 'application/json' }); const a = el('a', { href: URL.createObjectURL(blob), download: `${spec.name.replace(/\W+/g, '_')}.json` }); a.click(); } }, 'Export JSON'),
       ),

@@ -8,6 +8,7 @@
 import './player.css';
 import { decodeReplay, REPLAY_MIME } from '../../../server/src/replayFormat';
 import type { AppCtx, ReplayView } from '../../app/context';
+import { splitDelta, splitName } from '../../app/raceGhost';
 import { replayUrl } from '../../app/replayLink';
 import { enterReplay, replayWorld } from '../../app/replaySession';
 import { OsdPlayback, ReplayClock, ReplayTrack, SPEEDS } from '../../app/replayTrack';
@@ -52,6 +53,10 @@ export async function openPlayer(ctx: AppCtx, bytes: Uint8Array, label: ReplayLa
   const world = await replayWorld(track);
   const h = track.header, gates = world.map.gates;
   const clock = new ReplayClock(track.t0, track.t1, 1 / track.rate, label.startAt ?? track.t0); // a permalink may start mid-lap
+  const comparison = label.comparison, loss = comparison?.largestLoss;
+  const inspecting = !!comparison && label.startAt !== undefined;
+  let showSplits = inspecting || prefs.show.splits;
+  if (inspecting) clock.pause();
   clock.loop = prefs.loop;
   const osd = new OsdPlayback(track.osd);
   const rec = new Float64Array(REC);
@@ -77,7 +82,11 @@ export async function openPlayer(ctx: AppCtx, bytes: Uint8Array, label: ReplayLa
     el('span', { class: 'rp-meta' }, [courseName ? `${trackName} · ${courseName}` : trackName, h.cls === 'custom' ? h.summary : className(h.cls), date].filter(Boolean).join(' · ')));
   const toggles = el('div', { class: 'rp-toggles', role: 'group', 'aria-label': 'Overlays' });
   const drawToggles = () => toggles.replaceChildren(
-    ...OVERLAYS.map(([k, name]) => el('button', { class: 'rp-chip', 'data-key': `ov-${k}`, 'aria-pressed': String(prefs.show[k]), onclick: () => { prefs.show[k] = !prefs.show[k]; drawToggles(); layoutCards(); } }, name)),
+    ...OVERLAYS.map(([k, name]) => el('button', { class: 'rp-chip', 'data-key': `ov-${k}`, 'aria-pressed': String(k === 'splits' ? showSplits : prefs.show[k]), onclick: () => {
+      if (k === 'splits') prefs.show.splits = showSplits = !showSplits;
+      else prefs.show[k] = !prefs.show[k];
+      drawToggles(); layoutCards();
+    } }, name)),
     el('button', { class: 'rp-chip', 'data-key': 'ov-link', 'aria-pressed': String(link), title: 'FPV camera: the video link’s noise and breakup, as the pilot saw them', onclick: () => toggleLink() }, 'Video link'));
   // the link only shows in the FPV picture, and a paused picture is drawn again so the change shows at once
   const toggleLink = () => {
@@ -105,10 +114,14 @@ export async function openPlayer(ctx: AppCtx, bytes: Uint8Array, label: ReplayLa
   const cards = el('div', { class: 'rp-cards' }, sticksCard, flightCard, battCard);
   const lapNow = el('div', { class: 'rp-lapclock lb-time' });
   const splitRows = h.gates.slice(1).map((g, i) => {
-    const n = i === h.gates.length - 2 ? 'Finish' : `Gate ${i + 2}`;
-    return el('li', { class: 'rp-split' }, el('span', {}, n), el('span', { class: 'lb-time' }, lapClock(g.t)));
+    const n = splitName(i + 1, h.gates.length - 1);
+    const split = comparison?.splits[i];
+    return el('li', { class: `rp-split${loss?.index === i + 1 ? ' largest-loss' : ''}` },
+      el('span', {}, n), el('span', { class: 'lb-time' }, split ? formatLap(h.splitsMs[i]) : lapClock(g.t)),
+      split ? el('span', { class: `rp-split-delta${split.deltaMs > 0 ? ' behind' : split.deltaMs < 0 ? ' ahead' : ''}`, title: `Sector ${splitDelta(split.sectorMs)}` }, splitDelta(split.deltaMs)) : null);
   });
-  const splitsCard = el('aside', { class: 'gm-card rp-card rp-splits', 'aria-label': 'Splits' }, el('h3', {}, 'Lap'), lapNow, el('ol', {}, ...splitRows));
+  const splitsCard = el('aside', { class: `gm-card rp-card rp-splits${comparison ? ' rp-compared' : ''}`, 'aria-label': 'Splits' },
+    el('h3', {}, comparison ? `Splits vs. ${comparison.name}` : 'Lap'), lapNow, el('ol', {}, ...splitRows));
 
   // timeline
   const span = Math.max(1e-6, track.t1 - track.t0), frac = (t: number) => (t - track.t0) / span;
@@ -124,6 +137,15 @@ export async function openPlayer(ctx: AppCtx, bytes: Uint8Array, label: ReplayLa
   const playBtn = btn('rp-play', 'Play', 'play', () => { clock.toggle(); }, 'gm-btn primary rp-btn rp-play');
   const loopBtn = btn('rp-loop', 'Loop', 'repeat', () => { clock.loop = prefs.loop = !clock.loop; loopBtn.setAttribute('aria-pressed', String(clock.loop)); });
   loopBtn.setAttribute('aria-pressed', String(clock.loop));
+  const lossText = loss ? `${splitDelta(loss.sectorMs)} to ${splitName(loss.index, h.gates.length - 1)}` : '';
+  const jumpToLoss = () => {
+    if (!loss) return;
+    clock.pause();
+    clock.seek(loss.start);
+    toast(`Biggest loss · ${lossText}`);
+  };
+  const jump = loss ? el('button', { class: 'gm-btn rp-btn', 'data-key': 'rp-loss', 'aria-keyshortcuts': 'J',
+    title: `Jump to biggest loss · ${lossText}`, onclick: jumpToLoss }, 'Biggest loss') : null;
   const speedSeg = el('div', { class: 'rp-seg', role: 'group', 'aria-label': 'Speed' }, ...SPEEDS.map((s, i) => el('button', { class: 'rp-segbtn', 'data-key': `sp-${i}`, 'aria-pressed': 'false', onclick: () => clock.setSpeed(i) }, speedLabel(s))));
   const camSeg = el('div', { class: 'rp-seg', role: 'group', 'aria-label': 'Camera' }, ...CAMS.map((c) => el('button', { class: 'rp-segbtn', 'data-key': `cam-${c}`, 'aria-pressed': 'false', onclick: () => setCam(c) }, c === 'los' ? 'LOS' : CAM_NAMES[c])));
   const controls = el('div', { class: 'rp-controls' },
@@ -131,7 +153,7 @@ export async function openPlayer(ctx: AppCtx, bytes: Uint8Array, label: ReplayLa
     btn('rp-stepb', 'Back one frame', 'chevronLeft', () => clock.step(-1)),
     playBtn,
     btn('rp-stepf', 'Forward one frame', 'chevron', () => clock.step(1)),
-    loopBtn, timeTxt, el('span', { class: 'gm-spacer' }), speedSeg, camSeg);
+    loopBtn, timeTxt, jump, el('span', { class: 'gm-spacer' }), speedSeg, camSeg);
   const hints = el('div', { class: 'rp-hints' });
   const bar = el('footer', { class: 'rp-bar' }, timeline, controls, hints);
   const stage = el('div', { class: 'rp-stage' });
@@ -140,7 +162,7 @@ export async function openPlayer(ctx: AppCtx, bytes: Uint8Array, label: ReplayLa
   const root = el('div', { class: 'rp', role: 'dialog', 'aria-modal': 'true', 'aria-label': `Lap replay: ${formatLap(h.lapMs)} on ${trackName}` }, stage, top, cards, splitsCard, bar, status, toastEl);
 
   const layoutCards = () => {
-    sticksCard.hidden = !prefs.show.sticks; flightCard.hidden = !prefs.show.flight; battCard.hidden = !prefs.show.battery; splitsCard.hidden = !prefs.show.splits;
+    sticksCard.hidden = !prefs.show.sticks; flightCard.hidden = !prefs.show.flight; battCard.hidden = !prefs.show.battery; splitsCard.hidden = !showSplits;
   };
   const say = (t: string) => { status.textContent = t; };
   /** A short visible message (and the same words for screen readers). */
@@ -168,7 +190,12 @@ export async function openPlayer(ctx: AppCtx, bytes: Uint8Array, label: ReplayLa
 
   // ---- input --------------------------------------------------------------------------------
   const seekBy = (s: number) => clock.seek(clock.t + s);
-  const allOverlays = () => { const on = !OVERLAYS.some(([k]) => prefs.show[k]); for (const [k] of OVERLAYS) prefs.show[k] = on; drawToggles(); layoutCards(); };
+  const allOverlays = () => {
+    const on = !OVERLAYS.some(([k]) => k === 'splits' ? showSplits : prefs.show[k]);
+    for (const [k] of OVERLAYS) prefs.show[k] = on;
+    showSplits = on;
+    drawToggles(); layoutCards();
+  };
   const overlay: NavOverlay = {
     target: root, el: root, onClose: null,
     move(dir: Dir) { wake(); if (dir === 'left') seekBy(-1); else if (dir === 'right') seekBy(1); else clock.step(dir === 'up' ? 1 : -1); },
@@ -188,6 +215,7 @@ export async function openPlayer(ctx: AppCtx, bytes: Uint8Array, label: ReplayLa
       else if (k === 'c' || k === 'C') setCam(CAMS[(CAMS.indexOf(prefs.cam) + (e.shiftKey ? CAMS.length - 1 : 1)) % CAMS.length]);
       else if (k >= '1' && k <= '4') setCam(CAMS[+k - 1]);
       else if (k === 'o' || k === 'O') allOverlays();
+      else if ((k === 'j' || k === 'J') && loss) jumpToLoss();
       else if (k === 'l' || k === 'L') loopBtn.click();
       else if (k === 'm' || k === 'M') { muted = !muted; say(muted ? 'Sound off' : 'Sound on'); }
       else if (k === 'Home') clock.restart();
@@ -273,7 +301,7 @@ export async function openPlayer(ctx: AppCtx, bytes: Uint8Array, label: ReplayLa
     if (pos !== shown.pos) { shown.pos = pos; fill.style.transform = `scaleX(${pos / 2000})`; headTrack.style.transform = `translateX(${pos / 20}%)`; }
     const tt = `${lapClock(t)} / ${formatLap(h.lapMs)}`;
     if (tt !== shown.time) { shown.time = tt; timeTxt.textContent = tt; timeline.setAttribute('aria-valuenow', t.toFixed(2)); timeline.setAttribute('aria-valuetext', lapClock(t)); }
-    if (prefs.show.splits) {
+    if (showSplits) {
       const lt = lapClock(Math.max(0, Math.min(t, track.lap)));
       if (lt !== shown.lap) { shown.lap = lt; lapNow.textContent = lt; }
       const k = track.passed(t); // passes done: 1 = started
@@ -339,6 +367,7 @@ export async function openPlayer(ctx: AppCtx, bytes: Uint8Array, label: ReplayLa
   orbit.dist = 2.2 * Math.max(0.3, Math.min(1.3, ctx.build.info.components.frame.wheelbaseMm / 225));
   ui.open(overlay);
   playBtn.focus({ preventScroll: true });
-  say(`Playing the lap replay: ${formatLap(h.lapMs)} on ${trackName}`);
+  if (inspecting && loss) toast(`Biggest loss · ${lossText}`);
+  else say(`Lap replay · ${formatLap(h.lapMs)} on ${trackName}`);
   return { close };
 }

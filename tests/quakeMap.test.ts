@@ -3,8 +3,8 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'vitest';
 import { buildDrone, DEFAULT_SPEC } from '../src/builder/derive';
-import { MAPS, provideMapSource } from '../src/maps/maps';
-import { buildBrush, parseQuakeMap, QEntity, TEXTURES } from '../src/maps/quakeMap';
+import { MAPS, preloadMap, provideMapSource } from '../src/maps/maps';
+import { buildBrush, parseQuakeMap, QEntity } from '../src/maps/quakeMap';
 import { brushContains, BrushPrim, PrimitiveWorld, spawnGroundZ } from '../src/maps/world';
 import { ContactHit, MATERIALS } from '../src/sim/contact';
 import { QuadSim } from '../src/sim/quad';
@@ -36,8 +36,13 @@ test('parses a minimal brush with outward planes and Quake texture axes', () => 
   }
 });
 
-describe.each([['quake-e1m1', 'e1m1.map'], ['quake-dm3', 'dm3.map']])('%s', (id, file) => {
+const maps = [['quake-e1m1', 'e1m1.map'], ['quake-dm3', 'dm3.map']];
+await Promise.all(maps.map(async ([id, file]) => {
   provideMapSource(id, read(file));
+  await preloadMap(id);
+}));
+
+describe.each(maps)('%s', (id) => {
   const t0 = performance.now();
   const map = MAPS[id]();
   const buildMs = performance.now() - t0;
@@ -50,7 +55,7 @@ describe.each([['quake-e1m1', 'e1m1.map'], ['quake-dm3', 'dm3.map']])('%s', (id,
     expect(map.quake!.faces.length).toBeGreaterThan(2000);
     expect(map.quake!.lights.length).toBeGreaterThan(10);
     expect(buildMs).toBeLessThan(3000);
-    for (const f of map.quake!.faces) expect(TEXTURES[f.tex], f.tex).toBeDefined();
+    for (const f of map.quake!.faces) expect(map.quake!.textures[f.tex], f.tex).toBeDefined();
     // every brush is a closed convex volume whose centre lies inside all its planes
     for (const b of brushes) {
       const c = { x: 0, y: 0, z: 0 }, E = b.edges, n = E.length / 3;

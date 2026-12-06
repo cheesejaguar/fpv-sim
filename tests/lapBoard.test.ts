@@ -2,16 +2,25 @@
 // which laps count (every gate in order, real time, time scale 1), personal bests and the optional
 // post (never opened by itself), and the stored values.
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import { Scene } from 'three';
 import { CUSTOM_SUMMARY_RE, parseSubmission, unpackLap } from '../server/src/leaderboardCore';
+import type { ReplayHeader } from '../server/src/replayFormat';
 import { courseOf, defaultInitials, LapBoard, NO_REPLAY, onBoard } from '../src/app/leaderboard';
 import { MemoryKv } from '../src/worker/kv';
 import { KEYS, KV, validPbs } from '../src/app/persist';
-import { lapInvalid, newRace, onGate } from '../src/app/race';
+import { activeRaceGhost, lapInvalid, newRace, onGate, onRespawn, resetLaps } from '../src/app/race';
+import { prepareRaceGhost, selectRaceGhost } from '../src/app/raceGhost';
+import { ReplayTrack } from '../src/app/replayTrack';
 import { BATTERIES, FRAMES, MOTORS } from '../src/data/catalog';
 import { buildDrone, DEFAULT_SPEC, DroneSpec, PRESETS } from '../src/builder/derive';
 import { droneClass, droneSummary, presetOf } from '../src/builder/droneClass';
 import { formatLap, parseEntry } from '../src/net/leaderboard';
 import { initialsEdit, initialsState } from '../src/ui/menu/initials';
+import { MAPS } from '../src/maps/maps';
+import { withCourse } from '../src/maps/world';
+import { RaceGhostRenderer } from '../src/render/raceGhost';
+import { R, REC } from '../src/worker/shared';
+import { syntheticLap } from './helpers/replayLap';
 
 const memKv = (): KV & { m: Map<string, string> } => { const m = new Map<string, string>(); return { m, getItem: (k) => m.get(k) ?? null, setItem: (k, v) => { m.set(k, v); } }; };
 const whoop = PRESETS.find((p) => /65 mm/.test(p.name))!;
@@ -115,6 +124,28 @@ describe('lap validity', () => {
     expect(ctx.race.nextGate).toBe(1);
   });
 
+  test('a school lap updates the HUD without entering competitive results', () => {
+    const { ctx, lb, sent, laps, pass } = rig();
+    ctx.flightSchool = true;
+    pass(0, 10); pass(1, 14); pass(2, 18);
+    expect(pass(0, 22)).toBeUndefined();
+    expect(ctx.race).toMatchObject({ lapCount: 1, lastLap: 12, nextGate: 1 });
+    expect(sent).toEqual([]);
+    expect(laps).toEqual([]);
+    expect(lb.pending).toBeNull();
+    expect(lb.pbs).toEqual({});
+  });
+
+  test('a late or repeated gate message does not rewind a lap or its splits', () => {
+    const { ctx, pass } = rig();
+    pass(0, 10); pass(1, 14);
+    pass(0, 9); pass(2, 14); pass(2, NaN);
+    expect(ctx.race.nextGate).toBe(2);
+    expect(ctx.race.splits).toEqual([4]);
+    pass(2, 17);
+    expect(pass(0, 21)?.splitsMs).toEqual([4000, 7000, 11_000]);
+  });
+
   test('slow motion, pauses and a changed drone don’t count', () => {
     expect(lapInvalid({ timeScale: 0.5, simLap: 20, wallLap: 40, clsAtStart: 'a', cls: 'a' })).toMatch(/Slow motion/);
     expect(lapInvalid({ timeScale: 1, simLap: 20, wallLap: 26, clsAtStart: 'a', cls: 'a' })).toMatch(/paused/);
@@ -133,9 +164,96 @@ describe('lap validity', () => {
   });
 });
 
+describe('racing a replay', () => {
+  test('loads a recorded lap only for its course, gate order, drone class and selected time', async () => {
+    const lap = await syntheticLap('practice:figure8');
+    const source = { ...lap, name: 'ACE' };
+    const practice = MAPS.practice(), map = withCourse(practice, lap.course);
+    const ghost = await prepareRaceGhost(lap.replay, source, map, DEFAULT_SPEC);
+    expect(ghost.track.passes[0]).toBe(0);
+    await expect(prepareRaceGhost(lap.replay, source, withCourse(practice, 'slalom'), DEFAULT_SPEC)).rejects.toThrow(/same course/);
+    await expect(prepareRaceGhost(lap.replay, source, map, whoop)).rejects.toThrow(/drone class/);
+    const gates = map.gates.slice().reverse();
+    const wrongOrder = { ...map, gates, courses: [{ id: lap.course, name: 'Figure eight', gates }] };
+    await expect(prepareRaceGhost(lap.replay, source, wrongOrder, DEFAULT_SPEC)).rejects.toThrow(/gate order/);
+    await expect(prepareRaceGhost(lap.replay, { ...source, lapMs: lap.lapMs + 1 }, map, DEFAULT_SPEC)).rejects.toThrow(/selected lap/);
+  });
+
+  test('starts at gate zero, compares splits, and debriefs the biggest sector loss', () => {
+    const { ctx, laps, pass } = rig();
+    ctx.link = { reset: vi.fn() };
+    const passes = [0, 4, 8, 12];
+    const header = {
+      n: 1201, rate: 100, t0: 0, lapMs: 12_000, splitsMs: [4000, 8000, 12_000],
+      gates: passes.map((t, i) => ({ id: i % 3, t })),
+    } as ReplayHeader;
+    const source = { map: 'field', course: '', cls: 'freestyle5', lapMs: header.lapMs, name: 'ACE' };
+    const ghost = { source, track: new ReplayTrack({ header, columns: {}, osd: [] }) };
+    selectRaceGhost(ctx, ghost);
+    expect(activeRaceGhost(ctx)).toBeNull();
+    pass(0, 20);
+    expect(activeRaceGhost(ctx)).toBe(ghost);
+    expect(ctx.race.ghostStart).toBe(20);
+    pass(1, 24.5);
+    expect(ctx.race.ghostSplit).toMatchObject({ index: 1, deltaMs: 500, sectorMs: 500 });
+    pass(2, 30.5);
+    expect(ctx.race.ghostSplit).toMatchObject({ index: 2, deltaMs: 2500, sectorMs: 2000 });
+    const result = pass(0, 35);
+    expect(result).toMatchObject({ lapMs: 15_000, invalid: null });
+    expect(laps[0].comparison).toMatchObject({ name: 'ACE', largestLoss: { index: 2, start: 4.5, end: 10.5, sectorMs: 2000 } });
+    expect(ctx.race.ghostSplit).toMatchObject({ index: 3, deltaMs: 3000 });
+    expect(ctx.race.ghostStart).toBe(35);
+    onRespawn(ctx);
+    expect(activeRaceGhost(ctx)).toBeNull();
+    expect(ctx.race.ghostSplit).toBeNull();
+    pass(0, 40); pass(2, 43);
+    expect(activeRaceGhost(ctx)).toBeNull(); // skipped gate invalidates this comparison
+    pass(0, 44);
+    expect(activeRaceGhost(ctx)).toBe(ghost);
+    pass(1, 47.5);
+    expect(ctx.race.ghostSplit).toMatchObject({ index: 1, deltaMs: -500 });
+    ctx.race.lapStart = -1; // a practice-point recall cancels this lap without respawning
+    expect(activeRaceGhost(ctx)).toBeNull();
+    expect(ctx.race.ghostSplit).toBeNull();
+    pass(0, 50);
+    expect(activeRaceGhost(ctx)).toBe(ghost);
+    ctx.spec = whoop;
+    expect(activeRaceGhost(ctx)).toBeNull();
+    resetLaps(ctx);
+    expect(ctx.race.ghost).toBeNull();
+  });
+
+  test('renders one ghost at the frame’s lap time and hides it before the start and after the finish', async () => {
+    const { ctx, pass } = rig();
+    const lap = await syntheticLap('practice:figure8');
+    ctx.map = withCourse(MAPS.practice(), lap.course);
+    ctx.build = buildDrone(ctx.spec);
+    const scene = new Scene();
+    ctx.scene = { scene };
+    const ghost = await prepareRaceGhost(lap.replay, { ...lap, name: 'ACE' }, ctx.map, ctx.spec);
+    const renderer = new RaceGhostRenderer();
+    selectRaceGhost(ctx, ghost);
+    pass(ctx.map.gates[0].id, 20);
+    renderer.update(ctx, 19.99);
+    expect(scene.children).toHaveLength(0);
+    renderer.update(ctx, 21);
+    expect(scene.children).toHaveLength(1);
+    const model = scene.children[0], pose = new Float64Array(REC);
+    ghost.track.sample(1, pose);
+    expect(model.position.toArray()).toEqual([pose[R.px], pose[R.pz], -pose[R.py]]);
+    renderer.update(ctx, 22);
+    expect(scene.children).toEqual([model]);
+    renderer.update(ctx, 21 + ghost.track.lap);
+    expect(model.visible).toBe(false);
+    selectRaceGhost(ctx, null);
+    renderer.update(ctx, null);
+    expect(scene.children).toHaveLength(0);
+  });
+});
+
 describe('personal bests and posting', () => {
   afterEach(() => { vi.unstubAllGlobals(); });
-  const lap = (lapMs: number, extra: object = {}) => ({ map: 'field', course: '', cls: 'freestyle5', summary: '5" Freestyle 6S', lapMs, splitsMs: [lapMs / 2, lapMs], invalid: null, replay: Promise.resolve(Uint8Array.of(7, 7, lapMs % 256)), ...extra });
+  const lap = (lapMs: number, extra: object = {}) => ({ map: 'field', course: '', cls: 'freestyle5', summary: '5" Freestyle 6S', lapMs, splitsMs: [lapMs / 2, lapMs], date: Date.now(), invalid: null, replay: Promise.resolve(Uint8Array.of(7, 7, lapMs % 256)), ...extra });
 
   test('only a faster lap is a new best; it waits for the pilot (nothing opens by itself)', () => {
     const kv = memKv(), lb = new LapBoard(kv);
@@ -158,6 +276,33 @@ describe('personal bests and posting', () => {
     expect(lb.onLap(lap(30_000, { map: 'local-abc' }), 0)).toBe('pb');
     expect(lb.pending).toBeNull();
     expect(lb.note?.text).toMatch(/no global leaderboard/);
+  });
+
+  test('a best can be selected while its replay is still being recorded', async () => {
+    const lb = new LapBoard(memKv(), new MemoryKv());
+    let finish!: (bytes: Uint8Array) => void;
+    const replay = new Promise<Uint8Array>((resolve) => { finish = resolve; });
+    lb.onLap(lap(30_000, { map: 'local-abc', replay }), 0);
+    const pending = lb.localReplay('local-abc', '', 'freestyle5');
+    const bytes = Uint8Array.of(7, 7, 7);
+    finish(bytes);
+    expect(await pending).toEqual(bytes);
+    expect(await lb.localReplay('local-abc', '', 'freestyle5')).toEqual(bytes);
+  });
+
+  test('keeps the best available for racing and posting when replay storage fails', async () => {
+    const lb = new LapBoard(memKv(), { unavailable: 'blocked', get: async () => undefined, set: async () => false });
+    lb.onLap(lap(30_000), 0);
+    const offered = lb.offer('field', '', 'freestyle5')!;
+    vi.stubGlobal('location', { hostname: 'example.com' });
+    const fetcher = vi.fn(async (_url: string, _init: RequestInit) => new Response(JSON.stringify({ ok: true, stored: true, id: 42, entries: [] })));
+    vi.stubGlobal('fetch', fetcher);
+    expect(await lb.submit(offered, 'ACE')).toMatchObject({ ok: true, stored: true });
+    const bytes = Uint8Array.of(7, 7, 30_000 % 256);
+    expect(unpackLap(fetcher.mock.calls[0][1].body as Uint8Array)?.replay).toEqual(bytes);
+    expect(await lb.localReplay('field', '', 'freestyle5')).toEqual(bytes);
+    lb.onLap(lap(29_000, { replay: Promise.resolve(null) }));
+    expect(await lb.localReplay('field', '', 'freestyle5')).toBeNull();
   });
 
   test('posting sends a lap the server accepts and remembers the entry', async () => {

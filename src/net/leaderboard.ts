@@ -2,8 +2,9 @@
 // submits laps with their replays (POST), and fetches an entry's replay or one entry (share links).
 // Like the server browser, everything the relay sends is checked, since a pilot can point the sim at
 // any relay.
-import { CLASSES, hasTrack, LAP_MIME, LB_VERSION, packLap } from '../../server/src/leaderboardCore';
+import { CLASSES, CUSTOM, hasClass, hasTrack, LAP_MIME, LB_VERSION, packLap } from '../../server/src/leaderboardCore';
 import { MAX_REPLAY_BYTES } from '../../server/src/replayFormat';
+import { WEEK_MS, type WeeklyEvent } from '../../server/src/weeklyCore';
 import { multiplayerUrl } from './config';
 
 /** replay: the relay has the lap's replay (entries posted before replays existed have none). */
@@ -56,10 +57,18 @@ export async function fetchBoard(map: string, course: string, cls: string, timeo
   return { entries: entries(r.json), error: null };
 }
 
-export async function submitLap(s: LapSubmission, timeoutMs = 15000): Promise<SubmitResult> {
+export function submitLap(s: LapSubmission, timeoutMs = 15000): Promise<SubmitResult> {
+  return postLap('/leaderboard', s, timeoutMs);
+}
+
+export function submitWeeklyLap(eventId: string, s: LapSubmission, timeoutMs = 15000): Promise<SubmitResult> {
+  return postLap(`/leaderboard/weekly/${encodeURIComponent(eventId)}`, s, timeoutMs);
+}
+
+async function postLap(path: string, s: LapSubmission, timeoutMs: number): Promise<SubmitResult> {
   const json = JSON.stringify({ v: LB_VERSION, client: s.client, map: s.map, course: s.course || undefined, class: s.cls, initials: s.initials, lapMs: s.lapMs, splitsMs: s.splitsMs, timeScale: 1, summary: s.summary });
   const body = packLap(json, s.replay);
-  const r = await call('/leaderboard', { method: 'POST', headers: { 'Content-Type': LAP_MIME }, body, cache: 'no-store' }, timeoutMs);
+  const r = await call(path, { method: 'POST', headers: { 'Content-Type': LAP_MIME }, body, cache: 'no-store' }, timeoutMs);
   if ('error' in r) return { ok: false, stored: false, entries: [], error: r.error };
   const j = r.json;
   if (r.status !== 200 || j?.ok !== true) {
@@ -72,6 +81,36 @@ export async function submitLap(s: LapSubmission, timeoutMs = 15000): Promise<Su
     id: int(j.id, 1, 1e12) ? j.id : undefined, rank: int(j.rank, 1, 10_000) ? j.rank : null,
     entries: entries(j), error: null,
   };
+}
+
+export interface WeeklyBoard {
+  event: WeeklyEvent;
+  current: WeeklyEvent;
+  archive: WeeklyEvent[];
+  entries: BoardEntry[];
+  now: number;
+}
+
+function parseWeeklyEvent(x: any): WeeklyEvent | null {
+  if (!x || typeof x.id !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(x.id)) return null;
+  const start = new Date(`${x.id}T00:00:00Z`);
+  if (start.getUTCDay() !== 1 || start.toISOString().slice(0, 10) !== x.id || x.opensAt !== start.getTime() || x.closesAt !== x.opensAt + WEEK_MS) return null;
+  if (typeof x.course !== 'string' || !hasTrack(x.map, x.course) || !hasClass(x.cls) || x.cls === CUSTOM) return null;
+  return { id: x.id, map: x.map, course: x.course, cls: x.cls, opensAt: x.opensAt, closesAt: x.closesAt };
+}
+
+export async function fetchWeeklyBoard(id?: string, timeoutMs = 6000): Promise<{ board: WeeklyBoard; error: null } | { board: null; error: string }> {
+  const path = id ? `/leaderboard/weekly/${encodeURIComponent(id)}` : '/leaderboard/weekly';
+  const r = await call(path, { cache: 'no-store' }, timeoutMs);
+  if ('error' in r) return { board: null, error: r.error };
+  if (r.status !== 200) return { board: null, error: typeof r.json?.error === 'string' ? r.json.error.slice(0, 120) : `The server answered ${r.status}.` };
+  const j = r.json, event = parseWeeklyEvent(j?.event), current = parseWeeklyEvent(j?.current);
+  if (!event || !current || (id ? id !== event.id : event.id !== current.id) || !int(j.now, current.opensAt, current.closesAt - 1) || event.opensAt > current.opensAt) {
+    return { board: null, error: 'The server sent an invalid weekly event.' };
+  }
+  const archive = Array.isArray(j.archive) ? (j.archive as unknown[]).map(parseWeeklyEvent)
+    .filter((e): e is WeeklyEvent => e !== null && e.opensAt < current.opensAt) : [];
+  return { board: { event, current, archive, entries: entries(j).filter((e) => e.cls === event.cls), now: j.now }, error: null };
 }
 
 /** An entry's replay (.fpvreplay bytes), or why it can't be had. */

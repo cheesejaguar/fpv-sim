@@ -30,15 +30,29 @@
 .um .um-radio { display: grid; gap: 8px; margin: 0 0 14px; }
 .um .um-radio label { display: grid; grid-template-columns: 22px 1fr; gap: 10px; cursor: pointer; }
 .um .um-radio small { display: block; color: var(--gm-fg-muted); }
-.um .um-link { display: flex; gap: 8px; margin: 0 0 12px; }
+.um .um-link { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
+.um .um-link input, .um .um-toolbar input { flex: 1 1 220px; width: auto; min-width: 0; }
 .um .um-status { color: var(--gm-fg-muted); min-height: 1.5em; margin: 0 0 12px; }
+.um .um-status:empty { display: none; }
 .um .um-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 12px; }
-.um .um-list { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); margin: 0 0 14px; }
+.um .um-tabs { flex-wrap: wrap; }
+.um .um-tabs .gm-tab[aria-pressed="true"], .um .um-filters [aria-pressed="true"] { color: var(--gm-fg); background: var(--gm-card-hi); border-color: var(--gm-secondary); }
+.um .um-filters, .um .um-badges { display: flex; flex-wrap: wrap; gap: 6px; }
+.um .gm-btn[hidden] { display: none; }
+.um .gm-btn[aria-disabled="true"] { opacity: 0.65; cursor: progress; }
+.um .um-detail > .gm-btn { margin-bottom: 12px; }
+.um .um-list { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); margin: 0 0 14px; }
 .um .um-card { display: flex; flex-direction: column; gap: 6px; padding: 12px; border-radius: var(--gm-radius-sm); border: 1px solid var(--gm-border-soft); background: var(--gm-card-hi); }
-.um .um-card .tt { font-family: var(--gm-font-display); font-size: 17px; line-height: 1.2; overflow-wrap: anywhere; }
-.um .um-card .ts { font-size: 13px; color: var(--gm-fg-muted); overflow-wrap: anywhere; }
-.um .um-card img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; background: #0b0b1c; }
+.um .um-card-top { display: flex; gap: 8px; justify-content: space-between; align-items: flex-start; }
+.um .um-card .tt { margin: 6px 0 0; font-family: var(--gm-font-display); font-size: 17px; line-height: 1.2; overflow-wrap: anywhere; }
+.um .um-card .um-star { padding: 0; min-width: 36px; font-size: 21px; line-height: 1; }
+.um .um-star[aria-pressed="true"] { color: var(--gm-warn); }
+.um .um-card .ts, .um .um-detail .ts { font-size: 13px; color: var(--gm-fg-muted); overflow-wrap: anywhere; }
+.um .um-card img, .um .um-detail img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; background: #0b0b1c; }
 .um .um-card .gm-actions { justify-content: flex-start; margin-top: auto; }
+.um .um-badges { margin: 2px 0 6px; }
+.um .um-course { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; padding: 9px 12px; border-radius: var(--gm-radius-sm); background: var(--gm-card-hi); }
+.um .um-courses { display: grid; gap: 6px; margin-bottom: 14px; }
 .um-badge { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 999px; font-size: 12px; font-weight: 600; letter-spacing: 0.04em; background: rgba(251, 191, 36, 0.16); color: #fde68a; white-space: nowrap; width: fit-content; }
 
 /* flying a user map: a small banner over the HUD */

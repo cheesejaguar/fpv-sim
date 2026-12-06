@@ -6,7 +6,7 @@
 //            X-Map-Rights: yes        the uploader confirmed they made it / may share every asset in it
 //            X-Map-Listed: 1 | 0      listed in the browser, or unlisted (for room shares and links)
 //            X-Client: <32 hex>       the browser's random token (stored hashed: the owner)
-//   GET    /maps?sort=new|popular&cursor=&q=   listed maps (status ok), newest or most downloaded
+//   GET    /maps?sort=new|popular&cursor=&q=&mode=race|freestyle|whoop   listed maps (status ok)
 //   GET    /maps/u-…                 the map's metadata and file manifest
 //   GET    /maps/u-…/package.zip     the package (immutable; 451 while hidden, 410 once removed)
 //   GET    /maps/u-…/preview         its preview image
@@ -19,6 +19,7 @@
 // the same id, and clients re-hash what they download.
 import { checkPackage, ManifestFile, MAX_UPLOAD_BYTES, unzipPackage, USER_MAP_RE } from './mapPackage';
 import { MapFormatError } from '../../src/maps/mapDoc';
+import { describeCourses, FREESTYLE_COURSE, MAP_FILTERS, type CourseSummary, type MapFilter } from '../../src/maps/library';
 
 export const REPORT_HIDE = 5;        // distinct reporters that hide a map until it is reviewed
 export const DAILY_UPLOADS = 20;     // new maps per network (hashed IP) per day
@@ -34,6 +35,7 @@ export type MapStatus = 'ok' | 'hidden' | 'removed';
 /** A map as clients see it (no owner or network hashes). */
 export interface PublicMap {
   id: string; metaId: string; name: string; author: string; license: string; version: string; description: string; tags: string[];
+  courses?: CourseSummary[];
   size: number; created: number; downloads: number; listed: boolean; status: MapStatus; preview: boolean;
 }
 export interface MapRecord extends PublicMap { files: ManifestFile[]; previewType: string; owner: string; net: string; reports: number }
@@ -52,7 +54,7 @@ const SCHEMA = [
     id TEXT PRIMARY KEY, meta_id TEXT NOT NULL, name TEXT NOT NULL, author TEXT NOT NULL, license TEXT NOT NULL, version TEXT NOT NULL,
     description TEXT NOT NULL, tags TEXT NOT NULL, size INTEGER NOT NULL, files TEXT NOT NULL, preview TEXT NOT NULL,
     created INTEGER NOT NULL, owner TEXT NOT NULL, net TEXT NOT NULL, listed INTEGER NOT NULL, status TEXT NOT NULL,
-    downloads INTEGER NOT NULL DEFAULT 0, reports INTEGER NOT NULL DEFAULT 0
+    downloads INTEGER NOT NULL DEFAULT 0, reports INTEGER NOT NULL DEFAULT 0, courses TEXT
   )`,
   'CREATE INDEX IF NOT EXISTS maps_new ON maps (status, listed, created)',
   'CREATE INDEX IF NOT EXISTS maps_popular ON maps (status, listed, downloads)',
@@ -67,23 +69,29 @@ const SCHEMA = [
 
 const str = (v: unknown) => String(v ?? '');
 function rowToRecord(r: Record<string, unknown>): MapRecord {
-  let tags: string[] = [], files: ManifestFile[] = [];
+  let tags: string[] = [], files: ManifestFile[] = [], courses: CourseSummary[] | undefined;
   try { tags = JSON.parse(str(r.tags)); } catch { /* none */ }
   try { files = JSON.parse(str(r.files)); } catch { /* none */ }
+  if (r.courses != null) try { courses = JSON.parse(str(r.courses)); } catch { /* legacy row */ }
   return {
     id: str(r.id), metaId: str(r.meta_id), name: str(r.name), author: str(r.author), license: str(r.license), version: str(r.version),
-    description: str(r.description), tags, size: Number(r.size), files, previewType: str(r.preview), preview: !!r.preview,
+    description: str(r.description), tags, courses, size: Number(r.size), files, previewType: str(r.preview), preview: !!r.preview,
     created: Number(r.created), owner: str(r.owner), net: str(r.net), listed: Number(r.listed) === 1, status: str(r.status) as MapStatus,
     downloads: Number(r.downloads), reports: Number(r.reports),
   };
 }
 export function toPublic(m: MapRecord): PublicMap {
-  return { id: m.id, metaId: m.metaId, name: m.name, author: m.author, license: m.license, version: m.version, description: m.description, tags: m.tags, size: m.size, created: m.created, downloads: m.downloads, listed: m.listed, status: m.status, preview: m.preview };
+  return { id: m.id, metaId: m.metaId, name: m.name, author: m.author, license: m.license, version: m.version, description: m.description, tags: m.tags, courses: m.courses, size: m.size, created: m.created, downloads: m.downloads, listed: m.listed, status: m.status, preview: m.preview };
 }
 
 /** The index's logic over SQL (the MapIndex Durable Object below, or node:sqlite in tests). */
 export class MapIndexCore {
-  constructor(private sql: Sql) { for (const q of SCHEMA) this.sql.exec(q); }
+  constructor(private sql: Sql) {
+    for (const q of SCHEMA) this.sql.exec(q);
+    if (!this.sql.exec('PRAGMA table_info(maps)').toArray().some((c) => c.name === 'courses')) {
+      this.sql.exec('ALTER TABLE maps ADD COLUMN courses TEXT');
+    }
+  }
 
   get(id: string): MapRecord | null {
     const r = this.sql.exec('SELECT * FROM maps WHERE id = ?', id).toArray()[0];
@@ -91,10 +99,14 @@ export class MapIndexCore {
   }
 
   /** Before storing a new package: is it known (or removed), and may this network publish another today? */
-  admit(id: string, owner: string, net: string, listed: boolean, now: number): { state: 'exists'; map: MapRecord } | { state: 'removed' | 'quota' | 'new' } {
+  admit(id: string, owner: string, net: string, listed: boolean, now: number, courses?: CourseSummary[]): { state: 'exists'; map: MapRecord } | { state: 'removed' | 'quota' | 'new' } {
     const m = this.get(id);
     if (m) {
       if (m.status === 'removed') return { state: 'removed' };
+      if (m.courses === undefined && courses !== undefined) {
+        this.sql.exec('UPDATE maps SET courses = ? WHERE id = ?', JSON.stringify(courses), id);
+        m.courses = courses;
+      }
       // the owner publishing it again as listed lists it (an unlisted share made public)
       if (listed && !m.listed && owner && m.owner === owner) { this.sql.exec('UPDATE maps SET listed = 1 WHERE id = ?', id); m.listed = true; }
       return { state: 'exists', map: m };
@@ -109,15 +121,27 @@ export class MapIndexCore {
   }
 
   insert(m: Omit<MapRecord, 'downloads' | 'reports' | 'preview' | 'status'>): void {
-    this.sql.exec(`INSERT OR IGNORE INTO maps (id, meta_id, name, author, license, version, description, tags, size, files, preview, created, owner, net, listed, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ok')`,
-    m.id, m.metaId, m.name, m.author, m.license, m.version, m.description, JSON.stringify(m.tags), m.size, JSON.stringify(m.files), m.previewType, m.created, m.owner, m.net, m.listed ? 1 : 0);
+    this.sql.exec(`INSERT OR IGNORE INTO maps (id, meta_id, name, author, license, version, description, tags, size, files, preview, created, owner, net, listed, status, courses)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ok', ?)`,
+    m.id, m.metaId, m.name, m.author, m.license, m.version, m.description, JSON.stringify(m.tags), m.size, JSON.stringify(m.files), m.previewType, m.created, m.owner, m.net, m.listed ? 1 : 0, m.courses === undefined ? null : JSON.stringify(m.courses));
   }
 
   /** Listed maps that are ok, newest or most downloaded first; q matches the name or the author. */
-  list(sort: 'new' | 'popular', offset: number, q: string): { maps: PublicMap[]; next: number | null } {
+  list(sort: 'new' | 'popular', offset: number, q: string, mode?: MapFilter): { maps: PublicMap[]; next: number | null } {
     const where = ["status = 'ok'", 'listed = 1'], args: unknown[] = [];
     if (q) { const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`; where.push("(name LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\')"); args.push(like, like); }
+    if (mode) {
+      const matchingTag = 'EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)';
+      args.push(mode);
+      if (mode === 'race') {
+        where.push(`(${matchingTag} OR EXISTS (SELECT 1 FROM json_each(courses) WHERE json_extract(value, '$.id') != ?))`);
+        args.push(FREESTYLE_COURSE);
+      } else if (mode === 'freestyle') {
+        where.push(`(${matchingTag} OR (NOT EXISTS (SELECT 1 FROM json_each(tags) WHERE value = 'whoop')
+          AND (json_array_length(courses) = 0 OR EXISTS (SELECT 1 FROM json_each(courses) WHERE json_extract(value, '$.id') = ?))))`);
+        args.push(FREESTYLE_COURSE);
+      } else where.push(matchingTag);
+    }
     const order = sort === 'popular' ? 'downloads DESC, created DESC, id' : 'created DESC, id';
     const rows = this.sql.exec(`SELECT * FROM maps WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT ? OFFSET ?`, ...args, PAGE + 1, offset).toArray();
     const next = rows.length > PAGE && offset + PAGE <= MAX_OFFSET ? offset + PAGE : null;
@@ -166,7 +190,8 @@ export class MapIndexCore {
     if (url.pathname === '/list') {
       const sort = url.searchParams.get('sort') === 'popular' ? 'popular' : 'new';
       const offset = Math.max(0, Math.min(MAX_OFFSET, Math.floor(Number(url.searchParams.get('offset')) || 0)));
-      return out(this.list(sort, offset, (url.searchParams.get('q') ?? '').slice(0, 64)));
+      const mode = MAP_FILTERS.find((filter) => filter === url.searchParams.get('mode'));
+      return out(this.list(sort, offset, (url.searchParams.get('q') ?? '').slice(0, 64), mode));
     }
     if (req.method !== 'POST') return out({ error: 'bad request' }, 400);
     let b: any;
@@ -174,7 +199,7 @@ export class MapIndexCore {
     const id = typeof b?.id === 'string' && USER_MAP_RE.test(b.id) ? b.id : '';
     if (!id) return out({ error: 'bad id' }, 400);
     switch (url.pathname) {
-      case '/admit': return out(this.admit(id, str(b.owner), str(b.net), b.listed === true, now));
+      case '/admit': return out(this.admit(id, str(b.owner), str(b.net), b.listed === true, now, b.courses));
       case '/insert': this.insert({ ...b.map, id, created: now }); return out({ ok: true, map: this.get(id) });
       case '/hit': return out({ status: this.hit(id, str(b.who), now) });
       case '/report': { const r = this.report(id, str(b.reporter), str(b.reason), now); return r ? out(r) : out({ error: 'not found' }, 404); }
@@ -241,6 +266,8 @@ export async function mapsRoute(req: Request, url: URL, d: MapDeps): Promise<Res
     if (sub) return json({ error: 'not found' }, 404);
     if (req.method === 'GET') {
       const qs = new URLSearchParams({ sort: url.searchParams.get('sort') === 'popular' ? 'popular' : 'new', offset: String(Math.floor(Number(url.searchParams.get('cursor')) || 0)), q: (url.searchParams.get('q') ?? '').slice(0, 64) });
+      const mode = MAP_FILTERS.find((filter) => filter === url.searchParams.get('mode'));
+      if (mode) qs.set('mode', mode);
       const r = await call(`/list?${qs}`).catch(() => null);
       if (!r || r.status !== 200) return json({ maps: [], next: null, error: 'map index unavailable' }, 503);
       return json({ maps: r.j.maps, next: r.j.next === null ? null : String(r.j.next) }, 200, 'public, max-age=30');
@@ -331,14 +358,15 @@ async function publish(req: Request, d: MapDeps, call: (path: string, body?: unk
   const id = pkg.id;
   if (await d.denied([`map:${id}`])) return json({ ok: false, error: 'this map was removed and cannot be published again' }, 410);
   const [owner, net] = await Promise.all([d.hash(`client|${client}`), d.ip ? d.hash(d.ip) : Promise.resolve('')]);
-  const a = await call('/admit', { id, owner, net, listed });
+  const courses = describeCourses(pkg.doc);
+  const a = await call('/admit', { id, owner, net, listed, courses });
   if (a.status !== 200 || !a.j) return json({ ok: false, error: 'map index unavailable' }, 503);
   if (a.j.state === 'removed') return json({ ok: false, error: 'this map was removed and cannot be published again' }, 410);
   if (a.j.state === 'quota') return json({ ok: false, error: `at most ${DAILY_UPLOADS} new maps per day from one network; try again tomorrow` }, 429);
   if (a.j.state === 'exists') return json({ ok: true, id, existing: true, listed: !!a.j.map?.listed, status: a.j.map?.status, warnings: pkg.warnings }, 200);
   await bucket.put(pkgKey(id), body, { httpMetadata: { contentType: PKG_MIME } });
   if (pkg.preview) await bucket.put(prevKey(id, pkg.preview.type), files.get(pkg.preview.path)!, { httpMetadata: { contentType: pkg.preview.type } });
-  const rec = { ...pkg.meta, files: pkg.manifest, size: pkg.size, previewType: pkg.preview?.type ?? '', owner, net, listed };
+  const rec = { ...pkg.meta, courses, files: pkg.manifest, size: pkg.size, previewType: pkg.preview?.type ?? '', owner, net, listed };
   const ins = await call('/insert', { id, map: rec });
   if (ins.status !== 200) return json({ ok: false, error: 'map index unavailable' }, 503);
   return json({ ok: true, id, existing: false, listed, status: 'ok', warnings: pkg.warnings }, 201);

@@ -42,6 +42,11 @@
 .ghud .race dd.rec .ini { font-family: var(--h-display); font-weight: 400; letter-spacing: 0.12em; color: var(--h-violet); margin-right: 0.5em; }
 .ghud .race dd.rec.mine .ini { color: var(--h-ok); }
 .ghud .race .gate { margin-top: 0.5em; font-size: max(13px, 0.82em); color: var(--h-mut); letter-spacing: 0.06em; }
+.ghud .race .ghost-split { margin-top: 0.5em; font-size: 0.9em; }
+.ghud .race .ghost-name { color: #70dfff; }
+.ghud .race .ghost-split div { display: flex; justify-content: space-between; gap: 0.7em; font-variant-numeric: tabular-nums; }
+.ghud .race .ghost-split .ahead { color: var(--h-ok); }
+.ghud .race .ghost-split .behind { color: var(--h-warn); }
 .ghud .race .bar { height: 0.32em; border-radius: 99px; background: rgba(148, 163, 184, 0.25); margin-top: 0.25em; overflow: hidden; }
 .ghud .race .bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--h-violet), var(--h-rose)); border-radius: 99px; transition: width 200ms ease; }
 .ghud .race .board { margin: 0.55em 0 0; padding: 0.45em 0 0; border-top: 1px solid var(--h-border); list-style: none; font-size: max(13px, 0.86em); font-variant-numeric: tabular-nums; }

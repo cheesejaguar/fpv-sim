@@ -524,7 +524,7 @@ export class QuadSim {
     }
   }
 
-  /** Semi-implicit Euler over dt: forces Fw (world, N), torques Tq (body, N·m), rotor angular momentum h (body). */
+  /** Advance the rigid body with world forces, body torques and body-frame rotor angular momentum. */
   private integrate(Fw: V3, Tq: V3, h: V3, dt: number): void {
     const p = this.p, s = this.s, m = p.mass;
     s.accWorld.x = Fw.x / m; s.accWorld.y = Fw.y / m; s.accWorld.z = Fw.z / m - G0;
@@ -533,19 +533,35 @@ export class QuadSim {
     rotateInv(s.specForce, s.q, sfw);
     s.vel.x += s.accWorld.x * dt; s.vel.y += s.accWorld.y * dt; s.vel.z += s.accWorld.z * dt;
     s.pos.x += s.vel.x * dt; s.pos.y += s.vel.y * dt; s.pos.z += s.vel.z * dt;
-    // Euler: I*wdot = tau - w x (I*w + h)
-    const I = p.inertia, w = s.w;
+    // The gyroscopic term does no work. A single Euler update adds rotational energy on each
+    // step of an off-axis spin, which can turn an otherwise finite crash tumble into a runaway.
+    // Evaluate angular acceleration at the midpoint angular velocity.
+    const w = s.w, mid = this.t2;
+    this.angularAcceleration(mid, w, Tq, h);
+    const half = dt * 0.5;
+    mid.x = w.x + mid.x * half;
+    mid.y = w.y + mid.y * half;
+    mid.z = w.z + mid.z * half;
+    const dw = this.t3;
+    this.angularAcceleration(dw, mid, Tq, h);
+    w.x += dw.x * dt;
+    w.y += dw.y * dt;
+    w.z += dw.z * dt;
+    qintegrate(s.q, w, dt);
+  }
+
+  /** Euler's rigid-body equation, I·dw/dt = torque − w × (I·w + h). */
+  private angularAcceleration(out: V3, w: V3, torque: V3, h: V3): void {
+    const I = this.p.inertia, Ii = this.Iinv;
     const Iwx = I.xx * w.x - I.xy * w.y - I.xz * w.z + h.x;
     const Iwy = -I.xy * w.x + I.yy * w.y - I.yz * w.z + h.y;
     const Iwz = -I.xz * w.x - I.yz * w.y + I.zz * w.z + h.z;
-    const gx = Tq.x - (w.y * Iwz - w.z * Iwy);
-    const gy = Tq.y - (w.z * Iwx - w.x * Iwz);
-    const gz = Tq.z - (w.x * Iwy - w.y * Iwx);
-    const Ii = this.Iinv;
-    w.x += (Ii[0] * gx + Ii[1] * gy + Ii[2] * gz) * dt;
-    w.y += (Ii[3] * gx + Ii[4] * gy + Ii[5] * gz) * dt;
-    w.z += (Ii[6] * gx + Ii[7] * gy + Ii[8] * gz) * dt;
-    qintegrate(s.q, w, dt);
+    const gx = torque.x - (w.y * Iwz - w.z * Iwy);
+    const gy = torque.y - (w.z * Iwx - w.x * Iwz);
+    const gz = torque.z - (w.x * Iwy - w.y * Iwx);
+    out.x = Ii[0] * gx + Ii[1] * gy + Ii[2] * gz;
+    out.y = Ii[3] * gx + Ii[4] * gy + Ii[5] * gz;
+    out.z = Ii[6] * gx + Ii[7] * gy + Ii[8] * gz;
   }
 
   /**
@@ -727,12 +743,21 @@ export class QuadSim {
       const digs = isProp || c.kind === 'motor';
       let mu = isProp ? Math.min(1, mat.friction + 0.3) : mat.friction;
       if (digs) mu += mat.snag * Math.min(1, depth / (0.3 * c.radius));
-      // Coulomb friction with sticking: at most mu*fn, and no more than stops this contact's share of
-      // the sliding in one step (vt / (dt * invM * nTouch)). That is static friction at the velocity
-      // level: a quad on a slope gentler than atan(mu) stays put instead of creeping down it at
-      // ~5 cm/s, and the force can never overshoot (it stays inside the explicit integrator's limit).
+      // Cap the combined sliding resistance at the force that stops this contact's share of slip
+      // in one step. Uncapped ploughing can reverse the slip and add energy during a turf strike.
       const plough = digs ? mat.plough * Math.min(depth, c.radius) : 0; // N/(m/s): tips cutting turf
-      const ftk = vt > 1e-6 ? Math.min(mu * fn, vt / (dt * invM * Math.max(1, nTouch))) / vt + plough : 0;
+      let slipLimit = 1 / (dt * invM * nTouch);
+      if (plough > 0 && vt > 1e-6 && mu * fn / vt + plough > slipLimit) {
+        // Only the lever arm perpendicular to slip contributes to the contact's angular response.
+        // Using the full radius here over-limits turf resistance and allows long skids.
+        const tangent = this.t3;
+        tangent.x = tx / vt; tangent.y = ty / vt; tangent.z = tz / vt;
+        rotateInv(tangent, s.q, tangent);
+        const lever = cross(this.t4, c.pos, tangent);
+        const lever2 = lever.x * lever.x + lever.y * lever.y + lever.z * lever.z;
+        slipLimit = 1 / (dt * (1 / p.mass + lever2 / this.iMin) * nTouch);
+      }
+      const ftk = vt > 1e-6 ? Math.min(mu * fn / vt + plough, slipLimit) : 0;
       const f = this.fTmp;
       f.x = fn * nx - ftk * tx; f.y = fn * ny - ftk * ty; f.z = fn * nz - ftk * tz;
       Fw.x += f.x; Fw.y += f.y; Fw.z += f.z;

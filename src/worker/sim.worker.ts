@@ -13,7 +13,8 @@
 // at a time; any uncaught error posts { type: 'fatal' } (the bridge restarts the worker once).
 import { Betaflight, armingFlagNames } from '../bf/bfModule';
 import { batteryCli, defaultCli, loopCli, osdGrid, osdLayout } from '../bf/defaults';
-import { DEFAULT_SPEC, DroneBuild, DroneSpec, preloadPropTable } from '../builder/derive';
+import { checkTuneSave, garageTuneCli, garageTunePlan, tuneBackup, type TuneBackup } from '../bf/tunes';
+import { buildDrone, DEFAULT_SPEC, DroneBuild, DroneSpec, preloadPropTable } from '../builder/derive';
 import { hasMap, MapEntry, MAPS, preloadMap, registerMap } from '../maps/maps';
 import { MapDef, withCourse, withSpawn } from '../maps/world';
 import { Spectrum } from '../sim/fft';
@@ -27,6 +28,7 @@ import { EepromStore } from './fwCli';
 import { IdbKv } from './kv';
 import { createShared, FromWorker, GyroSpectrum, OSD_MAX_COLS, OSD_MAX_ROWS, R, REC, RING_N, Shared, StickSampler, Telemetry, ToWorker } from './shared';
 import { apVehicle } from '../ap/apConfig';
+import type { ArduPilotLink } from '../ap/apLink';
 import { apOsd, apOsdSize } from '../ap/apOsd';
 import { apModuleUrl, browserSpawn } from '../ap/apSpawn';
 
@@ -61,6 +63,7 @@ self.onunhandledrejection = (ev: PromiseRejectionEvent) => { ev.preventDefault()
 
 let sh: Shared;
 let fwState = 0;
+let garageSwitching = false;
 
 let wallStart = 0, simAtWallStart = 0;
 let realtime = false; // inside loop(): sim time maps onto the wall clock (stick timestamps apply)
@@ -114,6 +117,7 @@ const core = new FlightCore({
     // StickSampler); outside real-time stepping (boot, CLI batches) simply the newest poll
     sticks.packetMs = 1000 / core.settings.rcLinkHz;
     if (!(realtime && sticks.sample(sh, wallAt(core.simT), out))) for (let i = 0; i < 16; i++) out[i] = sh.rc[i];
+    if (garageSwitching) { out[2] = 1000; out[4] = 1000; }
     run?.packet(core.steps, out);
   },
   log: (text) => post({ type: 'log', text }),
@@ -161,10 +165,11 @@ async function loadMap(id: string): Promise<boolean> {
   if (core.map && want !== core.settings.mapId) return false; // superseded by a newer map change while loading
   // (a run that began while this map was loading flew the old one: it can't go on)
   stopRun('the map changed');
+  const courseId = core.settings.courseId ?? '', spawnId = core.settings.spawnId ?? '';
   let m: MapDef;
-  try { m = withSpawn(withCourse(MAPS[id](), core.settings.courseId), core.settings.spawnId); } catch (e) { error = (e as Error).message; id = 'field'; m = MAPS.field(); }
+  try { m = withSpawn(withCourse(MAPS[id](), courseId), spawnId); } catch (e) { error = (e as Error).message; id = 'field'; m = MAPS.field(); }
   core.setMap(m);
-  post({ type: 'mapLoaded', id, requested: want, ok: !error, error });
+  post({ type: 'mapLoaded', id, requested: want, courseId, spawnId, ringHead: Atomics.load(sh.ctrl, 1), ok: !error, error });
   return true;
 }
 
@@ -362,6 +367,101 @@ async function cliBatch(lines: string[]): Promise<string> {
   return out;
 }
 
+/** Change the plant and flight controller as one operation in the firmware queue. */
+async function garageApply(m: Extract<ToWorker, { type: 'garageApply' }>) {
+  const previousAp = core.apVehicle, previousBf = core.bf;
+  let ap: ArduPilotLink | null = null;
+  let backup: TuneBackup | undefined;
+  try {
+    const nextAp = apVehicle(m.spec), plan = m.tune === null ? null : garageTunePlan(m.tune);
+    if (nextAp && plan) throw new Error('Betaflight tunes require a Betaflight build.');
+    if (plan?.propsOut != null && plan.propsOut !== (m.spec.propDirection === 'props-out')) throw new Error('The tune and the saved build disagree on prop direction.');
+
+    // A menu pauses physics at once, so let the disarm packet reach Betaflight on the held plant.
+    // ArduPilot's heartbeat is the authority on whether it is armed.
+    if (!previousAp && core.armed && sh.rc[4] < 1500) core.advanceFirmware(250);
+    if (core.armed || core.ap?.hub.tel.armed || sh.rc[4] >= 1500) throw new Error('Disarm before switching garage builds.');
+    garageSwitching = true;
+    await preloadPropTable(m.spec.prop);
+    const build = buildDrone(m.spec);
+    const map = core.map;
+    let bf: Betaflight | undefined, calibration: string | undefined;
+
+    if (nextAp) {
+      ap = core.prepareArduPilot(build);
+      const name = `Ardu${nextAp === 'plane' ? 'Plane' : 'Copter'} 4.7.2`;
+      if (!ap) throw new Error(`${name} WASM is unavailable.`);
+      const t0 = performance.now();
+      while (!ap.started && (ap.status === 'loading' || ap.status === 'running') && !ap.failure && performance.now() - t0 < 30000) await sleep(25);
+      if (!ap.started) throw new Error(`${name} could not start for this build${ap.failure ? ` (${ap.failure})` : ''}.`);
+      if (map !== core.map) throw new Error('The map changed while loading. Try loading the build again.');
+    } else {
+      // Configure and calibrate a separate FC on the new build's held sensors. The live plant,
+      // EEPROM and active controller are untouched if any CLI setting fails.
+      bf = previousBf ? await previousBf.spawn() : await loadFirmware();
+      const stage = new FlightCore({ sticks: (out) => { out.fill(1500); out.fill(1000, 4); out[2] = 1000; } });
+      stage.settings = core.settings;
+      stage.map = core.map;
+      stage.world = core.world;
+      stage.env = stage.makeEnv();
+      stage.gps.origin = { ...core.gps.origin };
+      stage.spec = m.spec;
+      stage.buildQuad(false, false, build);
+      stage.bf = bf;
+      const liveBf = previousBf && !previousAp && fwState === 2 ? previousBf : null;
+      // A reproducible run cannot have unsaved CLI edits. Read its EEPROM on the held candidate
+      // so the backup doesn't add out-of-band RC packets to the run being recorded.
+      const liveTuneSource = !run ? liveBf : null;
+      const previousImage = liveTuneSource ? undefined : previousBf?.eepromGet() ?? await eeprom.load();
+      if (previousImage) bf.eepromSet(previousImage);
+      stage.powerOnFirmware();
+      stage.advanceFirmware(500);
+      if (previousImage) backup = tuneBackup(stage.cliBatch(['diff all']));
+      checkTuneSave(stage.cliBatch(garageTuneCli(build, plan)));
+      if (!stage.calibrateAccLevel()) throw new Error('Betaflight could not calibrate the accelerometer for this build.');
+      calibration = accBoardKey(stage.quad.imu);
+      if (liveTuneSource) backup = tuneBackup(core.cliBatch(['diff all']));
+    }
+
+    stopRun('the garage build changed');
+    core.spec = m.spec;
+    core.buildQuad(false, false, build);
+    blankOsd();
+    if (ap) {
+      core.installArduPilot(ap);
+      ap = null; // the live plant owns the link now
+    } else if (bf) {
+      core.stopArduPilot();
+      core.bf = bf;
+      core.armed = false;
+      core.motorCmd.fill(0);
+      core.gps.powerOn(core.fcT);
+      accCalKey = calibration;
+      bfHw = bfHardware();
+      bf.eepromDirty();
+      const [saved] = await Promise.all([
+        eeprom.save(bf.eepromGet()),
+        kv.set(ACC_CAL_KEY, accCalKey),
+        kv.set(BF_HW_KEY, JSON.stringify(bfHw)),
+        kv.set('bf-defaults-version', DEFAULTS_VERSION),
+        ...(FW_VERSION === 'dev' ? [] : [kv.set('bf-fw-version', FW_VERSION)]),
+      ]);
+      if (!saved && !kv.unavailable) post({ type: 'log', text: 'The Garage build loaded, but its Betaflight configuration could not be saved for the next launch.' });
+    }
+    fwState = 2; core.fwRunning = true; Atomics.store(sh.ctrl, 7, 2);
+    if (nextAp || previousAp || !previousBf) post({ type: 'ready', fw: nextAp ? `Ardu${nextAp === 'plane' ? 'Plane' : 'Copter'} 4.7.2` : bf!.version });
+    post({ type: 'built', info: serializeInfo(core.build) });
+    post({ type: 'garageApplied', id: m.id, result: { ok: true, message: 'Garage build loaded.', backup } });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    post({ type: 'garageApplied', id: m.id, result: { ok: false, message } });
+  } finally {
+    ap?.terminate();
+    garageSwitching = false;
+    resyncClock();
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Main lockstep loop
 
@@ -545,7 +645,7 @@ function tick(): number {
   const now = performance.now();
   const wallDt = Math.min(0.5, (now - lastTickWall) / 1000); lastTickWall = now;
   const settings = core.settings;
-  if (settings.paused || fwState === 1) { resyncClock(); return 10; }
+  if (settings.paused || fwState === 1 || garageSwitching) { resyncClock(); return 10; }
   const target = simAtWallStart + ((now - wallStart) / 1000) * settings.timeScale;
   const dt = 1 / settings.physicsHz;
   let n = Math.floor((target - core.simT) / dt);
@@ -622,7 +722,8 @@ self.onmessage = (ev: MessageEvent<ToWorker>) => {
 };
 
 function dispatch(m: ToWorker) {
-  if (m.type === 'spec' || m.type === 'cli' || m.type === 'cliBatch' || m.type === 'factoryReset' || m.type === 'runStart' || m.type === 'runStop' || m.type === 'sync') fwOps = fwOps.then(() => guarded(() => firmwareOp(m)));
+  if (m.type === 'spec' || m.type === 'garageApply' || m.type === 'cli' || m.type === 'cliBatch' || m.type === 'factoryReset' || m.type === 'runStart' || m.type === 'runStop' || m.type === 'sync') fwOps = fwOps.then(() => guarded(() => firmwareOp(m)));
+  else if (garageSwitching && (m.type === 'settings' || m.type === 'registerMap' || m.type === 'reset' || m.type === 'practice')) fwOps = fwOps.then(() => guarded(() => handle(m)));
   else void guarded(() => handle(m));
 }
 
@@ -661,6 +762,7 @@ async function firmwareOp(m: ToWorker) {
   // anything that changes the flight controller or the airframe ends a reproducible run
   if (run && (m.type === 'spec' || m.type === 'cli' || m.type === 'cliBatch' || m.type === 'factoryReset')) stopRun(m.type === 'spec' ? 'the drone changed' : 'Betaflight was configured');
   switch (m.type) {
+    case 'garageApply': await garageApply(m); break;
     case 'sync': post({ type: 'synced', id: m.id }); break;
     case 'runStart': {
       if (core.ap) { post({ type: 'log', text: 'Reproducible run: not with ArduPilot (its threads are not deterministic); fly a Betaflight build' }); break; }
@@ -819,8 +921,9 @@ async function handle(m: ToWorker) {
       break;
     }
     case 'clearBbl': bbl.clear(); break;
-    case 'mavlink': core.ap?.write(1, m.data); break;
+    case 'mavlink': if (!garageSwitching) core.ap?.write(1, m.data); break;
     case 'ap': {
+      if (garageSwitching) { post({ type: 'apResult', id: m.id, ok: false, message: 'Wait for the garage build switch to finish.' }); break; }
       const ap = core.ap;
       if (!ap) { post({ type: 'apResult', id: m.id, ok: false, message: 'this build flies Betaflight' }); break; }
       const op = m.op, hub = ap.hub, id = m.id;
