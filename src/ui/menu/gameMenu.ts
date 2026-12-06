@@ -66,6 +66,8 @@ export interface MenuHost {
   startWeekly(event: WeeklyEvent, stillCurrent: () => boolean): Promise<void>;
   loadTrials(): Promise<WeeklyTrials>;
   freestyleResult(): FreestyleResult | null;
+  mapForReadyCheck(): string;
+  switchingBuild(): boolean;
   joinRoom(code: string, room?: { name: string; public: boolean }, role?: RoomRole): void;
   onOpenChange(open: boolean): void;
   /** personal bests + the global leaderboard */
@@ -264,6 +266,7 @@ export class GameMenu {
 
   /** Leave the current screen: a settings panel with unsaved edits asks first. */
   private leave(then: () => void) {
+    if (this.host.switchingBuild()) return;
     const g = dirtyGuard(this.screenEl);
     if (!g) { then(); return; }
     void confirmDialog({ title: 'Discard unsaved changes?', body: g.what?.() ?? 'Some changes in this panel are not applied yet.', ok: 'Discard changes', cancel: 'Keep editing', danger: true })
@@ -422,14 +425,14 @@ export class GameMenu {
     const freestyle = paused ? this.host.freestyleResult() : null;
     const items: HTMLElement[] = paused
       ? [
-        this.item({ icon: 'play', title: 'Resume', sub: 'Back to the quad', primary: true, autofocus: true, onClick: () => this.close() }),
+        this.item({ icon: 'play', title: 'Resume', sub: mp.spectating ? 'Back to the live pilot view' : 'Back to the quad', primary: true, autofocus: true, onClick: () => this.close() }),
         ...(freestyle ? [this.item({ icon: 'zap', title: 'Freestyle scorecard', sub: `${freestyle.points} points in your last run`, onClick: () => this.go('freestyleScore') })] : []),
         ...(this.host.editorBack?.() ? [this.item({ icon: 'wrench', title: 'Back to editor', sub: 'The map builder, where the quad is now', onClick: () => this.host.editorBack?.()?.() })] : []),
         ...(this.host.board.pending ? [this.item({ icon: 'trophy', title: 'Post your lap', sub: `New personal best ${formatLap(this.host.board.pending.lapMs)}: add your initials to the leaderboard`, onClick: () => this.openInitials() })] : []),
         ...(last ? [this.item({ icon: 'video', title: 'Replay last lap', sub: `${formatLap(last.lapMs)}: watch it in FPV, chase, line of sight or orbit`, onClick: () => this.watch(() => last.replay.then((b) => b ?? { error: 'That lap couldn’t be recorded (the simulator was paused or stalled during it).' }), { source: 'last', comparison: last.comparison }) })] : []),
         ...this.racePauseItems(last),
         ...(this.host.shots.last ? [this.item({ icon: 'share', title: 'Share your lap', sub: `Personal best ${formatLap(this.host.shots.last.lapMs)} as a card for your Instagram Story`, onClick: () => this.openShare(this.host.shots.last!) })] : []),
-        ...(!mp.spectating ? [this.item({ icon: 'rotate', title: 'Respawn', sub: 'Repaired quad, fresh battery, back on the pad', onClick: () => { this.host.startFlight(this.activeMode, true); this.close(); } })] : []),
+        ...(!mp.spectating && !(mp.myHeatRacer && mp.heatPhase() === 'countdown') ? [this.item({ icon: 'rotate', title: 'Respawn', sub: 'Repaired quad, fresh battery, back on the pad', onClick: () => { this.host.startFlight(this.activeMode, true); this.close(); } })] : []),
         this.item({ icon: 'trophy', title: 'Leaderboard', sub: 'Fastest laps worldwide, by track and drone', onClick: () => this.go('leaderboard') }),
         this.item({ icon: 'flag', title: 'Weekly time trials', sub: 'Fly this week’s course and compare results', onClick: () => this.go('weekly') }),
         this.item({ icon: 'target', title: 'Flight school', sub: 'Controller setup, hover, turns, and your first lap', onClick: () => this.go('flightSchool') }),
@@ -610,12 +613,25 @@ export class GameMenu {
     // race needs gates: a gateless map (or one still being checked) switches to the stadium
     if (this.ng.mode === 'race' && mapHasGates(this.ng.map) === false) this.ng.map = firstGatedMap();
     const raceMap = async () => { if (this.ng.mode === 'race' && !(await probeGates(this.ng.map))) this.ng.map = firstGatedMap(); };
+    const launchStatus = el('p', { class: 'gm-room-sub', role: 'status', hidden: true });
     const launch = el('button', { class: 'gm-btn cta', style: { width: '100%' }, onclick: () => {
       void this.confirmFly().then(async (ok) => {
         if (!ok) return;
         await raceMap();
-        const courseId = this.ng.mode === 'race' && this.host.sim().courseId === FREESTYLE_COURSE ? '' : undefined;
-        this.launchLocal(this.ng.mode, this.ng.map, courseId);
+        const { mode, map } = this.ng;
+        let courseId = mode === 'race' && this.host.sim().courseId === FREESTYLE_COURSE ? '' : undefined;
+        if (mode === 'freestyle') {
+          launch.disabled = true;
+          try {
+            await preloadMap(map);
+            courseId = MAPS[map]().courses?.some((course) => course.id === FREESTYLE_COURSE) ? FREESTYLE_COURSE : '';
+          } catch {
+            launchStatus.textContent = 'This map could not load. Try again or select another map.';
+            launchStatus.hidden = false;
+            return;
+          } finally { launch.disabled = false; }
+        }
+        if (this.openState && launch.isConnected && this.ng.mode === mode && this.ng.map === map) this.launchLocal(mode, map, courseId);
       });
     } }, icon('play'), 'LAUNCH');
     return el('div', { class: 'gm-two' },
@@ -635,7 +651,7 @@ export class GameMenu {
         el('h2', { class: 'gm-section-title' }, '3 · Drone'),
         this.droneTiles(rerender),
         el('p', { class: 'gm-lead', style: { marginTop: '14px' } }, 'Want to change every component? Settings → Drone builder has frames, motors, props, batteries and video systems, with sliders for every number.')),
-      el('div', {}, this.summary(launch)));
+      el('div', {}, this.summary(launch, launchStatus)));
   }
 
   // -------------------------------------------------------------------------------------------
@@ -699,7 +715,7 @@ export class GameMenu {
     void import('./roomActivity').then(({ roomActivity }) => {
       if (!box.isConnected || !this.openState) return;
       box.append(roomActivity(this.host.mp, {
-        loadedMap: () => this.host.track().map,
+        loadedMap: this.host.mapForReadyCheck,
         hasGates: probeGates,
         resume: () => { if (!this.inFlight) this.host.startFlight('free'); this.resume(); },
       }));

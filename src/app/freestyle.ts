@@ -14,7 +14,7 @@ const MAX_TURN_SECONDS = 2.5;
 
 type Trick = 'Roll' | 'Flip' | 'Gap';
 type Rotation = { axis: 'Roll' | 'Flip'; sign: number; startedAt: number; angle: number; inverted: boolean };
-type Pending = { trick: Trick; at: number };
+type Pending = { trick: 'Roll' | 'Flip'; at: number } | { trick: 'Gap'; at: number; gateId: number };
 export type FreestyleEnd = 'Time expired' | 'Reset' | 'Flight changed';
 export interface FreestyleEntry { trick: Trick; seconds: number; multiplier: number; points: number }
 export interface FreestyleResult { map: string; points: number; entries: readonly FreestyleEntry[]; reason: FreestyleEnd }
@@ -41,7 +41,6 @@ export class FreestyleRun {
   private cursor = 0;
 
   get waiting() { return this.startAt === null; }
-  get hasGaps() { return this.gates.length > 0; }
 
   start(map: MapDef, sh: Shared) {
     this.active = true;
@@ -52,7 +51,7 @@ export class FreestyleRun {
     this.lastTrick = null;
     this.entries = [];
     this.map = map.name;
-    this.gates = map.courses?.find((course) => course.id === FREESTYLE_COURSE)?.gates ?? [];
+    this.gates = map.courses?.find((course) => course.id === FREESTYLE_COURSE)?.gates.filter((gate) => gate.kind !== 'flag') ?? [];
     this.lastGapAt.clear();
     this.breakCombo();
     this.cursor = Atomics.load(sh.ctrl, 1);
@@ -91,7 +90,9 @@ export class FreestyleRun {
       if (!airborne) return;
       this.startAt = t;
     }
-    this.remaining = Math.max(0, FREESTYLE_SECONDS - (t - this.startAt));
+    const remaining = Math.max(0, FREESTYLE_SECONDS - (t - this.startAt));
+    if (remaining > this.remaining) { this.end('Flight changed'); return; }
+    this.remaining = remaining;
     if (this.remaining === 0) { this.end('Time expired'); return; }
     if (!airborne) {
       this.breakCombo();
@@ -102,14 +103,17 @@ export class FreestyleRun {
     this.position.x = s[offset + R.px]; this.position.y = s[offset + R.py]; this.position.z = s[offset + R.pz];
     const dt = this.previousAt === null ? 0 : t - this.previousAt;
     // Only score consecutive samples. A rewind, teleport or ring jump cannot make a gap crossing.
-    if (dt > 0 && dt <= 0.025) {
+    const dx = this.position.x - this.previous.x - dt * s[offset + R.vx];
+    const dy = this.position.y - this.previous.y - dt * s[offset + R.vy];
+    const dz = this.position.z - this.previous.z - dt * s[offset + R.vz];
+    if (dt > 0 && dt <= 0.025 && dx * dx + dy * dy + dz * dz <= 0.25 ** 2) {
       const qx = s[offset + R.qx], qy = s[offset + R.qy];
       this.trackRotation(t, dt, s[offset + R.wx], s[offset + R.wy], s[offset + R.wz], 1 - 2 * (qx * qx + qy * qy));
       for (const gate of this.gates) {
         if (t - (this.lastGapAt.get(gate.id) ?? -Infinity) < GAP_COOLDOWN_SECONDS) continue;
         if (!gatePassed(gate, this.previous, this.position)) continue;
-        this.lastGapAt.set(gate.id, t);
-        this.pending.push({ trick: 'Gap', at: t });
+        if (this.pending.some((p) => p.trick === 'Gap' && p.gateId === gate.id)) continue;
+        this.pending.push({ trick: 'Gap', at: t, gateId: gate.id });
       }
     } else this.breakCombo();
     this.previousAt = t;
@@ -144,9 +148,11 @@ export class FreestyleRun {
     this.rotation = { axis, sign: Math.sign(rate), startedAt: t, angle: Math.abs(rate) * dt, inverted: false };
   }
 
-  private bank({ trick, at }: Pending) {
-    this.combo = at - this.lastBankedAt <= COMBO_SECONDS ? Math.min(3, this.combo + 1) : 1;
+  private bank(entry: Pending) {
+    const { trick, at } = entry;
+    this.combo = at - this.lastBankedAt <= COMBO_SECONDS ? Math.min(3, this.lastTrick!.multiplier + 1) : 1;
     this.lastBankedAt = at;
+    if (entry.trick === 'Gap') this.lastGapAt.set(entry.gateId, at);
     const points = (trick === 'Gap' ? 150 : 100) * this.combo;
     this.points += points;
     this.lastTrick = { trick, seconds: at - this.startAt!, multiplier: this.combo, points };

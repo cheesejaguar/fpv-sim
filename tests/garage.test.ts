@@ -29,6 +29,23 @@ test('the last legacy build is retained when it is the only save', () => {
   expect(garage.slots[0].spec).toEqual(PRESETS[0]);
 });
 
+test('migration recognizes the same build with reordered overrides and keeps distinct custom builds', () => {
+  const { kv } = storage();
+  const last = { ...PRESETS[0], name: 'Last flown', overrides: { massScale: 1.2, kv: 1510 } };
+  const reordered = { ...last, overrides: { kv: 1510, massScale: 1.2 } };
+  save(KEYS.spec, last, kv);
+  save(KEYS.specMine, reordered, kv);
+  const garage = new Garage(reordered, kv);
+  expect(garage.slots.map((slot) => slot.spec)).toEqual([last]);
+  expect(garage.activeId).toBe('migrated-1');
+
+  const otherStore = storage().kv;
+  const mine = { ...PRESETS[0], name: 'My custom quad' };
+  save(KEYS.spec, last, otherStore);
+  save(KEYS.specMine, mine, otherStore);
+  expect(new Garage(last, otherStore).slots.map((slot) => slot.spec)).toEqual([last, mine]);
+});
+
 test('named slots keep validated parts and tunes, and a failed activation leaves the previous slot selected', async () => {
   const { kv } = storage();
   const garage = new Garage(PRESETS[0], kv);
@@ -70,7 +87,33 @@ test('malformed tunes and planes cannot activate arbitrary CLI commands', () => 
   const garage = new Garage(PRESETS[0], kv);
   expect(() => garage.add('Invalid', PRESETS[0], 'save')).toThrow('no Betaflight settings');
   expect(() => garage.add('Invalid', PRESETS[0], 'set name = x\x08\nset p_roll = 58')).toThrow('control characters');
+  expect(() => garage.add('Invalid', PRESETS[0], 'set yaw_motors_reversed = unknown')).toThrow('ON or OFF');
   expect(() => garage.add('Plane', PRESETS.find((p) => p.autopilot === 'ardupilot')!, 'set p_roll = 58')).toThrow('ArduPilot');
   save(KEYS.garage, { slots: [{ id: 'good', name: 'Keep the build', spec: PRESETS[0], tune: { cli: ['save'] } }, { id: 'bad', spec: { frame: '__proto__' } }] }, kv);
   expect(new Garage(PRESETS[0], kv).slots).toEqual([{ id: 'good', name: 'Keep the build', spec: PRESETS[0], tune: null }]);
+});
+
+test('a malformed saved tune preserves the slot without identifying it as the live build', () => {
+  const { kv } = storage();
+  save(KEYS.garage, { slots: [{ id: 'slot', name: 'Airframe', spec: PRESETS[0], tune: 'save' }], activeId: 'slot' }, kv);
+  const garage = new Garage(PRESETS[0], kv);
+  expect(garage.slots[0].tune).toBeNull();
+  expect(garage.activeId).toBeNull();
+});
+
+test('a superseded switch cannot publish its selection and storage failure is distinguishable from a failed switch', async () => {
+  const { kv } = storage();
+  const garage = new Garage(PRESETS[0], kv);
+  const slot = garage.add('Race', PRESETS[0]);
+  let finish!: () => void;
+  const pending = garage.select(slot.id, () => new Promise<void>((resolve) => { finish = resolve; }));
+  garage.leave();
+  finish();
+  await expect(pending).rejects.toThrow('Another build');
+  expect(garage.activeId).toBeNull();
+
+  kv.setItem = () => { throw new Error('Quota exceeded'); };
+  await expect(garage.select(slot.id, async () => {})).resolves.toBe(false);
+  expect(garage.activeId).toBe(slot.id);
+  expect(new Garage(slot.spec, kv).activeId).toBeNull();
 });

@@ -285,6 +285,8 @@ describe('MultiplayerClient', () => {
 
     ws.recv({ t: 's', id: 2, p: [1, 2, 3], q: [1, 0, 0, 0], r: 0, a: 0 });
     expect(mp.poseOf(mp.peers.get(2)!, 100)?.p).toEqual([1, 2, 3]);
+    ws.recv({ t: 'map', map: 'bando', by: 2 });
+    expect(mp.poseOf(mp.peers.get(2)!, 100)).toBeNull();
     ws.sent = [];
     expect(mp.poseDue(1000)).toBe(false);
     mp.sendPose(1000, [0, 0, 0], [1, 0, 0, 0], 0, false);
@@ -350,6 +352,7 @@ describe('MultiplayerClient', () => {
     last().open();
     expect(last().msgs()[0].resume).toBe(resume);
     last().recv(welcome(1));
+    expect(last().msgs().some((m) => m.t === 'heat_lap')).toBe(false);
     update(8700, { phase: 'running' });
     expect(last().msgs().at(-1)).toEqual({ t: 'heat_lap', id: epoch, lap: 1, lastMs: 3145 });
     update(8700, { phase: 'running', racers: [{ ...racer, laps: 1, bestMs: 3145, splitMs: 4300 }] });
@@ -358,6 +361,32 @@ describe('MultiplayerClient', () => {
     update(8700, { phase: 'finished', racers: [{ ...racer, laps: 2, finishMs: 4300 }] });
     expect(mp.heatPhase()).toBe('finished');
     expect(mp.mapLocked).toBe(false);
+  });
+
+  test('holds laps for the relay start and retries just the oldest unacknowledged lap', () => {
+    const epoch = 1_700_000_000_000;
+    const racer = { id: 1, name: 'Ann', color: '#ff7a1a', ready: true, connected: true, laps: 0,
+      bestMs: null, splitMs: null, finishMs: null, dnf: false };
+    const heat = { id: epoch, map: 'field', laps: 2, phase: 'countdown', startAt: epoch + 4000, endAt: epoch + 60_000, racers: [racer] };
+    mp.join('ABCDE', ME);
+    const ws = last();
+    const laps = () => ws.msgs().filter((m) => m.t === 'heat_lap').map((m) => m.lap);
+    ws.open(); ws.recv(welcome(1));
+    ws.recv({ t: 'pong' });
+    ws.recv({ t: 'heat', host: 1, now: epoch, heat });
+    vi.advanceTimersByTime(5000);
+    expect(mp.heatPhase()).toBe('running');
+    mp.sendHeatLap(0.5);
+    mp.sendHeatLap(0.5);
+    expect(laps()).toEqual([]);
+    const running = { ...heat, phase: 'running' };
+    ws.recv({ t: 'heat', host: 1, now: epoch + 5000, heat: running });
+    expect(laps()).toEqual([1]);
+    vi.advanceTimersByTime(3000);
+    expect(laps()).toEqual([1, 1]);
+    ws.recv({ t: 'heat', host: 1, now: epoch + 8000, heat: { ...running, racers: [{ ...racer, laps: 1, bestMs: 500, splitMs: 1000 }] } });
+    expect(laps()).toEqual([1, 1, 2]);
+    expect(mp.heatPhase(60_001)).toBe('running'); // only the room ends the heat
   });
 
   test('poses are timed by sender clock: network jitter does not wobble the playback', () => {

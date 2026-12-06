@@ -27,8 +27,8 @@ export const newRace = (): RaceState => ({ lapStart: -1, bestLap: Infinity, last
 /** A reference started at this lap's gate 0 and still matches the live flight. */
 export function activeRaceGhost(ctx: AppCtx): PreparedRaceGhost | null {
   const r = ctx.race;
-  if (!r.ghost || r.ghostStart === null || r.ghostStart !== r.lapStart) return null;
-  if (ghostMatches(r.ghost, ctx.map, ctx.spec)) return r.ghost;
+  if (r.ghostStart === null) return null;
+  if (r.ghost && r.ghostStart === r.lapStart && ghostMatches(r.ghost, ctx.map, ctx.spec)) return r.ghost;
   r.ghostStart = null;
   r.ghostSplit = null;
   return null;
@@ -57,7 +57,8 @@ export const newDrill = (): DrillState => ({ on: false, t0: 0, inside: 0, last: 
 export function onGate(ctx: AppCtx, gate: number, t: number, wall = performance.now()): LapResult | undefined {
   const r = ctx.race, gates = ctx.map.gates;
   const i = gates.findIndex((g) => g.id === gate);
-  if (i < 0) return; // not a gate of this map (sent before a map change)
+  if (i < 0 || !Number.isFinite(t) || t < 0) return;
+  if (r.lapStart >= 0 && t - r.lapStart <= (r.splits.at(-1) ?? 0)) return; // stale or repeated gate message
   const inOrder = i === r.nextGate;
   r.nextGate = (i + 1) % gates.length;
   const scale = ctx.sim.timeScale;
@@ -78,14 +79,18 @@ export function onGate(ctx: AppCtx, gate: number, t: number, wall = performance.
   }
   let completed: LapResult | undefined;
   r.ghostSplit = null;
-  if (r.lapStart >= 0 && inOrder && r.splits.length === gates.length - 1) {
+  const lapComplete = r.lapStart >= 0 && inOrder && r.splits.length === gates.length - 1;
+  if (lapComplete) {
     r.lastLap = t - r.lapStart; r.lapCount++; r.bestLap = Math.min(r.bestLap, r.lastLap);
+  }
+  if (lapComplete && !ctx.flightSchool) {
     ctx.mp.sendLap(r.lapCount, r.lastLap, r.bestLap);
     const cls = droneClass(ctx.spec), course = courseOf(ctx.map), summary = droneSummary(ctx.build);
     const timeScale = scale !== 1 ? scale : r.lapScale;
     const invalid = lapInvalid({ timeScale, simLap: r.lastLap, wallLap: (wall - r.lapWall) / 1000, clsAtStart: r.lapCls, cls });
     const splits = [...r.splits, r.lastLap];
     const lapMs = r.lastLap * 1000, splitsMs = splits.map((s) => s * 1000);
+    const date = Date.now();
     const comparison = ghost ? compareLap(ghost, splits) : undefined;
     r.ghostSplit = comparison?.splits.at(-1) ?? null;
     // the lap's replay (encoded once its post-roll is in): every gate pass, in lap time
@@ -93,15 +98,15 @@ export function onGate(ctx: AppCtx, gate: number, t: number, wall = performance.
     const replay = ctx.replays?.finishLap({
       start: r.lapStart, gates: passes, comparison,
       meta: {
-        app: APP_VERSION, commit: APP_COMMIT || undefined, date: Date.now(), map: ctx.map.id, course, cls, summary, ...roundLap(lapMs, splitsMs),
+        app: APP_VERSION, commit: APP_COMMIT || undefined, date, map: ctx.map.id, course, cls, summary, ...roundLap(lapMs, splitsMs),
         // (an ArduPilot build's Lua scripts are not needed to play the lap back, and a few kB of them
         // pushed the header past the 16 kB readers accept: their names stay, their text does not)
         spec: ctx.spec.apScripts ? { ...ctx.spec, apScripts: Object.fromEntries(Object.keys(ctx.spec.apScripts).map((k) => [k, ''])) } : ctx.spec,
         timeScale, physicsHz: ctx.sim.physicsHz, wind: ctx.sim.wind, timeOfDay: ctx.view?.timeOfDay, invalid,
       },
     });
-    completed = { map: ctx.map.id, course, cls, summary, lapMs, splitsMs, invalid, replay };
-    ctx.lb.onLap(completed);
+    completed = { map: ctx.map.id, course, cls, summary, lapMs, splitsMs, date, invalid, replay };
+    ctx.lb.onLap(completed, wall);
   }
   // gate 0 also starts the next lap
   r.lapStart = t; r.splits = []; r.lapWall = wall; r.lapScale = scale; r.lapCls = droneClass(ctx.spec);
@@ -168,7 +173,8 @@ export function raceInfo(ctx: AppCtx): RaceInfo | null {
     pb = mine ? mine.lapMs / 1000 : undefined;
     if (top) record = { initials: top.initials, lap: top.lapMs / 1000, mine: ctx.lb.isMine(top.id) };
   }
+  const started = r.ghostStart !== null && r.ghostStart === r.lapStart;
   const ghost = r.ghost && ghostMatches(r.ghost, ctx.map, ctx.spec)
-    ? { name: r.ghost.source.name, started: r.ghostStart !== null, split: r.ghostSplit } : undefined;
+    ? { name: r.ghost.source.name, started, split: started ? r.ghostSplit : null } : undefined;
   return { lap: r.lapCount, last: r.lastLap, best: r.bestLap, gate: r.nextGate + 1, gates, room: mp.connected ? mp.room ?? undefined : undefined, board, pb, record, ghost };
 }

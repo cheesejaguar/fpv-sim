@@ -1,5 +1,5 @@
 import { apVehicle } from '../ap/apConfig';
-import { garageTunePlan } from '../bf/tunes';
+import { garageTunePlan, MAX_TUNE_LENGTH } from '../bf/tunes';
 import { DroneSpec, PRESETS } from '../builder/derive';
 import { KEYS, KV, parseSpec, readStored, save } from './persist';
 
@@ -17,7 +17,9 @@ interface GarageData { slots: GarageSlot[]; activeId: string | null }
 export type ActivateGarageBuild = (spec: DroneSpec, tune: string | null) => Promise<void>;
 
 const object = (raw: unknown): raw is Record<string, unknown> => !!raw && typeof raw === 'object' && !Array.isArray(raw);
-const sameSpec = (a: DroneSpec, b: DroneSpec) => JSON.stringify(a) === JSON.stringify(b);
+const specKey = (spec: DroneSpec) => JSON.stringify(spec, (_, value) =>
+  object(value) ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]])) : value);
+const sameSpec = (a: DroneSpec, b: DroneSpec) => specKey(a) === specKey(b);
 const nameOf = (raw: unknown) => typeof raw === 'string' ? raw.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, GARAGE_NAME_LENGTH) : '';
 
 function savedBuild(spec: DroneSpec, tune: string | null): Pick<GarageSlot, 'spec' | 'tune'> {
@@ -28,13 +30,17 @@ function savedBuild(spec: DroneSpec, tune: string | null): Pick<GarageSlot, 'spe
   const plan = garageTunePlan(tune);
   if (plan.propsOut !== null) validated.propDirection = plan.propsOut ? 'props-out' : 'props-in';
   const header = plan.version ? [`# Betaflight / ${plan.board} ${plan.version}`] : [];
-  return { spec: validated, tune: [...header, ...plan.apply].join('\n') };
+  const normalized = [...header, ...plan.apply].join('\n');
+  if (normalized.length > MAX_TUNE_LENGTH) throw new Error('The cleaned Betaflight tune exceeds 64 KB.');
+  return { spec: validated, tune: normalized };
 }
 
 function readGarage(raw: unknown): GarageData | null {
   if (!object(raw) || !Array.isArray(raw.slots)) return null;
   const slots: GarageSlot[] = [];
-  for (const entry of raw.slots.slice(0, MAX_SLOTS)) {
+  let activeId: string | null = null;
+  for (const entry of raw.slots) {
+    if (slots.length >= MAX_SLOTS) break;
     if (!object(entry) || typeof entry.id !== 'string' || !/^[a-zA-Z0-9-]{1,48}$/.test(entry.id) || slots.some((s) => s.id === entry.id)) continue;
     const spec = parseSpec(entry.spec);
     if (!spec) continue;
@@ -43,24 +49,32 @@ function readGarage(raw: unknown): GarageData | null {
       try { build = savedBuild(spec, entry.tune); } catch { /* keep the airframe if the tune is corrupt */ }
     }
     slots.push({ id: entry.id, name: nameOf(entry.name) || nameOf(spec.name) || 'Saved build', ...build });
+    if (entry.id === raw.activeId && (entry.tune == null || build.tune !== null)) activeId = entry.id;
   }
-  return { slots, activeId: typeof raw.activeId === 'string' ? raw.activeId : null };
+  return { slots, activeId };
 }
 
 export class Garage {
   private data: GarageData;
   private pending: string | null = null;
   private selectionRevision = 0;
+  private switchListeners = new Set<() => void>();
 
   constructor(current: DroneSpec, private storage?: KV | null) {
     this.data = readGarage(readStored(KEYS.garage, storage)?.data) ?? this.migrate();
     const active = this.data.slots.find((s) => s.id === this.data.activeId);
-    if (!active || !sameSpec(active.spec, current)) this.data.activeId = null;
+    const live = parseSpec(current);
+    if (!active || !live || !sameSpec(active.spec, live)) this.data.activeId = null;
   }
 
   get slots(): readonly GarageSlot[] { return this.data.slots; }
   get activeId(): string | null { return this.data.activeId; }
   get switching(): boolean { return this.pending !== null; }
+
+  onSwitch(listener: () => void): () => void {
+    this.switchListeners.add(listener);
+    return () => { this.switchListeners.delete(listener); };
+  }
 
   private migrate(): GarageData {
     const last = parseSpec(readStored(KEYS.spec, this.storage)?.data);
@@ -127,17 +141,21 @@ export class Garage {
     save(KEYS.garage, this.data, this.storage);
   }
 
-  async select(id: string, activate: ActivateGarageBuild): Promise<void> {
+  /** Returns whether the live selection could also be remembered for the next launch. */
+  async select(id: string, activate: ActivateGarageBuild): Promise<boolean> {
     if (this.switching) throw new Error('Wait for the current build switch to finish.');
     const slot = this.requireSlot(id);
     const revision = this.selectionRevision;
     this.pending = id;
     try {
+      for (const listener of this.switchListeners) listener();
       await activate(structuredClone(slot.spec), slot.tune);
-      if (revision === this.selectionRevision) {
-        this.data = { ...this.data, activeId: id };
-        save(KEYS.garage, this.data, this.storage);
-      }
-    } finally { this.pending = null; }
+      if (revision !== this.selectionRevision) throw new Error('Another build was selected during the switch.');
+      this.data = { ...this.data, activeId: id };
+      return save(KEYS.garage, this.data, this.storage);
+    } finally {
+      this.pending = null;
+      for (const listener of this.switchListeners) listener();
+    }
   }
 }

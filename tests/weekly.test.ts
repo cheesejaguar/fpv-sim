@@ -4,6 +4,7 @@ import { WEEK_MS, WEEKLY_EPOCH, weeklyEventAt, weeklyEventById, weeklyOpen } fro
 import { WeeklyTrials } from '../src/app/weekly';
 import { CLASS_IDS } from '../src/builder/droneClass';
 import { syntheticLap } from './helpers/replayLap';
+import { sqliteStorage } from './helpers/sqliteStorage';
 
 const first = weeklyEventAt(WEEKLY_EPOCH)!;
 const second = weeklyEventAt(WEEKLY_EPOCH + WEEK_MS)!;
@@ -34,12 +35,16 @@ test('weekly IDs are UTC Mondays and each rotation uses a stock class on an offi
 
 test('weekly attempts keep the fastest recorded lap, survive a retry, and post to the named event', async () => {
   const trials = new WeeklyTrials(null);
-  const lap = { ...first, summary: 'Freestyle', lapMs: 14_500.2, splitsMs: [6200.5, 14_500.2], invalid: null, replay: Promise.resolve(Uint8Array.of(1, 2)) };
+  const lap = { ...first, summary: 'Freestyle', lapMs: 14_500.2, splitsMs: [6200.5, 7200, 8200, 9200, 10_200, 11_200, 12_200, 14_500.2], date: first.opensAt, invalid: null, replay: Promise.resolve(Uint8Array.of(1, 2)) };
   trials.onLap(lap);
   trials.start(first);
   trials.onLap({ ...lap, invalid: 'paused', lapMs: 3000 });
   trials.onLap({ ...lap, course: 'slalom', lapMs: 4000 });
+  trials.onLap({ ...lap, date: first.opensAt - 1, lapMs: 3000 });
+  trials.onLap({ ...lap, date: first.closesAt, lapMs: 3000 });
+  trials.onLap({ ...lap, lapMs: 3000, splitsMs: [300, 500, 700, 900, 1200, 1600, 2000, 3000] });
   expect(trials.status(first.id).bestMs).toBeNull();
+  expect(trials.status(first.id).processing).toBe(false);
   let encode!: (bytes: Uint8Array | null) => void;
   trials.onLap({ ...lap, replay: new Promise((resolve) => { encode = resolve; }) });
   trials.onLap({ ...lap, lapMs: 15_000 });
@@ -60,7 +65,7 @@ test('weekly attempts keep the fastest recorded lap, survive a retry, and post t
   const [url, init] = fetcher.mock.calls[0];
   expect(new URL(url).pathname).toBe(`/leaderboard/weekly/${first.id}`);
   const sent = unpackLap(init.body as Uint8Array)!;
-  expect(JSON.parse(sent.json)).toMatchObject({ map: first.map, class: first.cls, initials: 'ACE', lapMs: 14_500, splitsMs: [6201, 14_500] });
+  expect(JSON.parse(sent.json)).toMatchObject({ map: first.map, class: first.cls, initials: 'ACE', lapMs: 14_500, splitsMs: [6201, 7200, 8200, 9200, 10_200, 11_200, 12_200, 14_500] });
   expect(sent.replay).toEqual(Uint8Array.of(3));
   expect(trials.status(first.id).posted).toBe(true);
   trials.start(second);
@@ -83,22 +88,19 @@ async function server() {
   )`);
   db.prepare('INSERT INTO laps (map, course, cls, owner, net, initials, lap_ms, splits, summary, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
     .run(first.map, first.course, first.cls, 'legacy', '', 'OLD', 42_000, '[]', 'Original lap', 1);
-  const sql = { exec: (q: string, ...b: Array<string | number | ArrayBuffer>) => {
-    const rows = db.prepare(q).all(...b.map((x) => x instanceof ArrayBuffer ? new Uint8Array(x) : x));
-    return { toArray: () => rows };
-  } };
-  const obj = new mod.Leaderboard({ storage: { sql } }, {});
+  const storage = sqliteStorage(db);
+  const obj = new mod.Leaderboard({ storage }, {});
   const stub = { fetch: (url: string, init?: RequestInit) => obj.fetch(new Request(url, init)) };
   const env = { LEADERBOARD: { idFromName: () => 'global', get: () => stub }, ALLOWED_ORIGINS: ORIGIN };
   const ask = (path: string, body?: Uint8Array<ArrayBuffer>) => mod.default.fetch(new Request(`https://relay.example/leaderboard${path}`, {
     method: body ? 'POST' : 'GET', body, headers: { Origin: ORIGIN },
   }), env) as Promise<Response>;
-  return { ask, obj, db };
+  return { ask, obj, db, reopen: () => new mod.Leaderboard({ storage }, {}) };
 }
 
 describe.skipIf(!sqlite)('weekly relay and SQLite board', () => {
   test('enforces the window and route, verifies replays, and preserves an isolated archive', async () => {
-    const { ask, db } = await server();
+    const { ask, db, reopen } = await server();
     const track = trackKey(first.map, first.course);
     const l = await syntheticLap(track, first.cls, { date: first.opensAt });
     const raw = { v: 2, client: '0123456789abcdef0123456789abcdef', map: l.map, course: l.course, class: l.cls, initials: 'ACE', lapMs: l.lapMs, splitsMs: l.splitsMs, timeScale: 1 };
@@ -137,6 +139,8 @@ describe.skipIf(!sqlite)('weekly relay and SQLite board', () => {
     expect(await (await ask('/weekly')).json()).toMatchObject({ event: second, current: second, archive: [first], entries: [] });
     expect(await (await ask(path)).json()).toMatchObject({ event: first, current: second, entries: [{ id: result.id }] });
     expect(db.prepare('SELECT event FROM laps ORDER BY id').all()).toEqual([{ event: '' }, { event: first.id }]);
+    const archive = await reopen().fetch(new Request(`https://board/weekly?event=${first.id}`));
+    expect(await archive.json()).toMatchObject({ event: first, entries: [{ id: result.id, replay: true }] });
     db.close();
   });
 

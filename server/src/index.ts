@@ -263,7 +263,12 @@ async function leaderboard(req: Request, env: Env, url: URL, ctx?: ExecutionCont
   // of its IP (entries per network), both salted
   const [owner, net] = await Promise.all([hashIp(`client|${p.sub.client}`, env.IP_SALT), ip ? hashIp(ip, env.IP_SALT) : Promise.resolve('')]);
   const destination = event ? `https://board/submit?event=${event.id}` : 'https://board/submit';
-  const r = await boardStub(env).fetch(destination, { method: 'POST', body: packBoard({ raw, owner, net }, lap.replay) });
+  let r: Response;
+  try {
+    r = await boardStub(env).fetch(destination, { method: 'POST', body: packBoard({ raw, owner, net }, lap.replay) });
+  } catch {
+    return reply({ ok: false, error: 'leaderboard unavailable' }, 503);
+  }
   if (!event) {
     const track = trackKey(p.sub.map, p.sub.course);
     for (const k of boardCache.keys()) if (k.startsWith(`${track}|`)) boardCache.delete(k);
@@ -346,6 +351,7 @@ export class Room implements DurableObject {
   private listed = false;
   private lastReport = 0;              // ms epoch of the last directory report
   private reportDue = 0;               // a debounced report is owed at this time (0: none)
+  private lobbyWrite = Promise.resolve(); // directory updates for this room must arrive in order
   private alarmAt: number | null = null;
   private wiped = true;                // storage is already empty (nothing to delete)
 
@@ -362,9 +368,18 @@ export class Room implements DurableObject {
       this.wiped = saved.size === 0 && this.alarmAt === null;
       // woken from hibernation: rebuild the roster from the sockets' attachments (same ids, no join
       // broadcast, no second welcome), so pilots never notice the room slept
-      for (const ws of this.state.getWebSockets()) this.core.restore(ws as unknown as Sock, ws.deserializeAttachment());
+      for (const ws of this.state.getWebSockets()) {
+        const attachment = ws.deserializeAttachment();
+        if (attachment !== null) this.core.restore(ws as unknown as Sock, attachment);
+      }
       const heat = saved.get('heat') as SavedHeat | undefined;
-      if (heat) this.core.restoreHeat(heat);
+      if (heat) {
+        const heatRevision = this.core.heatRevision;
+        this.core.restoreHeat(heat);
+        if (this.core.heatRevision !== heatRevision) {
+          await Promise.all([this.persistHeat(heatRevision), this.schedule()]);
+        }
+      }
     });
   }
 
@@ -378,15 +393,17 @@ export class Room implements DurableObject {
   /** A new connection (separate from fetch() so tests can drive it without a WebSocketPair). */
   async accept(server: WebSocket, code: string | null, ipHash: string | null): Promise<void> {
     await this.ready;
+    let saved: Promise<void> | undefined;
     if (code && CODE_RE.test(code) && (!this.codeSaved || this.code !== code)) {
       this.code = code; this.codeSaved = true; this.wiped = false;
-      await this.state.storage.put('code', code);
+      saved = this.state.storage.put('code', code);
     }
     this.state.acceptWebSocket(server);
     const st: SockState = { at: Date.now(), ...(ipHash ? { ip: ipHash } : {}) };
-    server.serializeAttachment(st);
     // refused (room full / too many sockets) -> already closed with 4001 / 1013
-    if (this.core.open(server as unknown as Sock, st.at, st.ip)) await this.schedule();
+    const opened = this.core.open(server as unknown as Sock, st.at, st.ip);
+    if (opened) server.serializeAttachment(st);
+    await Promise.all([saved, opened ? this.schedule() : undefined]);
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -397,8 +414,8 @@ export class Room implements DurableObject {
       // the protocol is text only; oversized binary ends the connection like oversized text
       if (message.byteLength > MAX_MSG_BYTES) {
         const left = this.core.drop(sock, 1009, 'message too big');
-        await this.persistHeat(heatRevision);
-        await this.settle(left ? 'roster' : null);
+        if (ws.readyState !== WebSocket.CLOSED) ws.serializeAttachment(null);
+        await Promise.all([this.persistHeat(heatRevision), this.settle(left ? 'roster' : null)]);
       }
       return;
     }
@@ -406,33 +423,35 @@ export class Room implements DurableObject {
     // only an accepted hello is stored, so hibernation can restore the pilot (repeated hellos cost
     // nothing). Every socket's attachment carries the room's next id too, so a restored room never
     // hands out the id of a pilot who already left.
-    if (res.joined || res.roleChanged) for (const w of this.state.getWebSockets()) { const s = this.core.state(w as unknown as Sock); if (s) w.serializeAttachment(s); }
+    if (res.joined || res.roleChanged) this.saveRoster();
+    else if (res.dropped && ws.readyState !== WebSocket.CLOSED) ws.serializeAttachment(null);
     const puts: Record<string, unknown> = {};
     if (res.mapChanged) puts.map = res.mapChanged;
     if (res.metaChanged) puts.meta = this.core.meta;
     const heatChanged = this.core.heatRevision !== heatRevision;
     if (heatChanged) puts.heat = this.core.savedHeat();
-    if (Object.keys(puts).length) { await this.state.storage.put(puts); this.wiped = false; }
-    if (res.joined || res.left || res.roleChanged) await this.settle('roster');
-    else if (res.mapChanged) await this.settle('map');
-    else if (heatChanged) await this.schedule();
+    let saved: Promise<void> | undefined;
+    if (Object.keys(puts).length) { this.wiped = false; saved = this.state.storage.put(puts); }
+    const settled = res.joined || res.left || res.roleChanged ? this.settle('roster')
+      : res.mapChanged ? this.settle('map') : heatChanged ? this.schedule() : undefined;
+    if (saved || settled) await Promise.all([saved, settled]);
   }
 
   async webSocketClose(ws: WebSocket, code?: number, reason?: string): Promise<void> {
     await this.ready;
     const heatRevision = this.core.heatRevision;
     const left = this.core.close(ws as unknown as Sock, code === 1000 && reason === 'leave');
+    if (ws.readyState !== WebSocket.CLOSED) ws.serializeAttachment(null);
     try { ws.close(); } catch { /* already closed */ }
-    await this.persistHeat(heatRevision);
-    await this.settle(left ? 'roster' : null);
+    await Promise.all([this.persistHeat(heatRevision), this.settle(left ? 'roster' : null)]);
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
     await this.ready;
     const heatRevision = this.core.heatRevision;
     const left = this.core.close(ws as unknown as Sock);
-    await this.persistHeat(heatRevision);
-    await this.settle(left ? 'roster' : null);
+    if (ws.readyState !== WebSocket.CLOSED) ws.serializeAttachment(null);
+    await Promise.all([this.persistHeat(heatRevision), this.settle(left ? 'roster' : null)]);
   }
 
   private async persistHeat(previous: number) {
@@ -441,44 +460,60 @@ export class Room implements DurableObject {
     await this.state.storage.put('heat', this.core.savedHeat());
   }
 
+  private saveRoster(removedOnly = false) {
+    // The runtime can still return sockets waiting for a close handshake. Leave a tombstone so a
+    // wake does not restore their roster entries, especially after another socket takes their id.
+    for (const ws of this.state.getWebSockets()) {
+      const current = this.core.state(ws as unknown as Sock);
+      if (!current || !removedOnly) ws.serializeAttachment(current);
+    }
+  }
+
   /** Hello deadlines, heat transitions, directory reports and the heartbeat share one alarm. */
   async alarm(): Promise<void> {
     await this.ready;
     this.alarmAt = null;
     const heatRevision = this.core.heatRevision;
-    this.core.sweep(Date.now());
+    if (this.core.sweep(Date.now())) this.saveRoster(true);
     if (this.core.size === 0 && this.core.heatDeadline() === null) { await this.wipe(); return; }
-    await this.persistHeat(heatRevision);
     const now = Date.now();
     const heartbeat = this.core.meta?.public && now - this.lastReport >= HEARTBEAT_MS - 100;
-    if ((this.reportDue && now >= this.reportDue - 100) || heartbeat) await this.report(0);
-    await this.schedule();
+    const report = (this.reportDue && now >= this.reportDue - 100) || heartbeat ? this.report(0) : undefined;
+    await Promise.all([this.persistHeat(heatRevision), this.schedule(), report]);
   }
 
   /** After a change: wipe an empty room, else tell the directory (debounced) and re-arm the alarm. */
   private async settle(kind: 'roster' | 'map' | null): Promise<void> {
     if (this.core.size === 0 && this.core.heatDeadline() === null) { await this.wipe(); return; }
-    if (kind) await this.report(kind === 'roster' ? REPORT_URGENT_MS : REPORT_MIN_MS);
-    await this.schedule();
+    const report = kind ? this.report(kind === 'roster' ? REPORT_URGENT_MS : REPORT_MIN_MS) : undefined;
+    await Promise.all([this.schedule(), report]);
   }
 
   /** Tell the lobby about this room (or that it is gone), at most once per minGap ms; a report that
    *  comes too soon is owed and sent by the alarm. Private rooms never talk to the lobby. */
-  private async report(minGap: number): Promise<void> {
+  private report(minGap: number): Promise<void> | undefined {
     if (!this.code || !(this.core.meta?.public || this.listed)) { this.reportDue = 0; return; }
     const now = Date.now();
     if (now - this.lastReport < minGap) { const due = this.lastReport + minGap; this.reportDue = this.reportDue ? Math.min(this.reportDue, due) : due; return; }
     this.reportDue = 0; this.lastReport = now;
     const entry = this.core.listing(this.code);
-    try {
-      if (entry) {
-        await lobbyStub(this.env).fetch('https://lobby/upsert', { method: 'POST', body: JSON.stringify(entry) });
-        this.listed = true;
-      } else if (this.listed) {
-        await lobbyStub(this.env).fetch('https://lobby/remove', { method: 'POST', body: JSON.stringify({ code: this.code }) });
-        this.listed = false;
-      }
-    } catch { /* the lobby is best-effort; the heartbeat retries */ }
+    if (entry) {
+      this.listed = true;
+      return this.writeLobby('upsert', entry);
+    }
+    if (this.listed) {
+      this.listed = false;
+      return this.writeLobby('remove', { code: this.code });
+    }
+  }
+
+  private writeLobby(path: 'upsert' | 'remove', entry: object): Promise<void> {
+    const body = JSON.stringify(entry);
+    this.lobbyWrite = this.lobbyWrite.then(async () => {
+      try { await lobbyStub(this.env).fetch(`https://lobby/${path}`, { method: 'POST', body }); }
+      catch { /* best effort; public rooms report again on the heartbeat */ }
+    });
+    return this.lobbyWrite;
   }
 
   private async schedule(): Promise<void> {
@@ -498,15 +533,13 @@ export class Room implements DurableObject {
 
   /** The room emptied: delist it and delete everything it stored. */
   private async wipe(): Promise<void> {
-    if (this.listed && this.code) {
-      try { await lobbyStub(this.env).fetch('https://lobby/remove', { method: 'POST', body: JSON.stringify({ code: this.code }) }); } catch { /* expires anyway */ }
-    }
+    const report = this.listed && this.code ? this.writeLobby('remove', { code: this.code }) : undefined;
     this.core.reset();
-    this.listed = false; this.reportDue = 0; this.lastReport = 0;
-    if (this.wiped) return;
-    this.wiped = true; this.codeSaved = false; this.alarmAt = null;
-    await this.state.storage.deleteAlarm();
-    await this.state.storage.deleteAll();
+    this.listed = false; this.reportDue = 0; this.lastReport = 0; this.code = null;
+    if (!this.wiped) {
+      this.wiped = true; this.codeSaved = false; this.alarmAt = null;
+      await Promise.all([this.state.storage.deleteAlarm(), this.state.storage.deleteAll(), report]);
+    } else await report;
   }
 }
 
@@ -571,7 +604,7 @@ const SCHEMA = [
 export class Leaderboard implements DurableObject {
   private sql: Sql;
   private limiter = new SubmitLimiter();
-  constructor(state: DurableObjectState, _env: Env) {
+  constructor(private state: DurableObjectState, _env: Env) {
     this.sql = state.storage.sql as unknown as Sql;
     for (const q of SCHEMA) this.sql.exec(q);
     if (!this.sql.exec('PRAGMA table_info(laps)').toArray().some((column) => column.name === 'event')) {
@@ -633,7 +666,7 @@ export class Leaderboard implements DurableObject {
     } catch { return out({ ok: false, error: 'bad json' }, 400); }
     if (url.pathname === '/delete') {
       const id = Number(body?.id);
-      const n = Number.isInteger(id) && this.remove(id) ? 1 : 0;
+      const n = Number.isInteger(id) && this.state.storage.transactionSync(() => this.remove(id)) ? 1 : 0;
       return out({ ok: n > 0, deleted: n }, n ? 200 : 404);
     }
     if (url.pathname !== '/submit') return out({ ok: false, error: 'not found' }, 404);
@@ -658,15 +691,17 @@ export class Leaderboard implements DurableObject {
       const list = ranked(board, s.cls);
       return out({ ok: true, stored: false, reason: 'slower', id: d.best.id, rank: rankOf(list, d.best.id), entries: list.map(toPublic) });
     }
-    // (no await from here on: the writes and the read-back are one atomic step for the object)
     // the pilot's slower entry (and its replay) makes way for the new one: a new id, never reused
     // (AUTOINCREMENT), so GET /leaderboard/:id/replay can be cached
-    if (d.update !== null) this.remove(d.update);
-    const id = Number(this.sql.exec('INSERT INTO laps (initials, lap_ms, splits, summary, at, net, map, course, cls, owner, event) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
-      s.initials, s.lapMs, JSON.stringify(s.splitsMs), s.summary, now, net, s.map, s.course, s.cls, owner, eventId ?? '').toArray()[0].id);
-    // (a BLOB is bound as an ArrayBuffer of exactly its bytes)
-    if (replay) this.sql.exec('INSERT OR REPLACE INTO replays (lap_id, data, bytes) VALUES (?, ?, ?)', id, replay.slice().buffer, replay.length);
-    for (const e of d.evict) this.remove(e);
+    const id = this.state.storage.transactionSync(() => {
+      if (d.update !== null) this.remove(d.update);
+      const id = Number(this.sql.exec('INSERT INTO laps (initials, lap_ms, splits, summary, at, net, map, course, cls, owner, event) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
+        s.initials, s.lapMs, JSON.stringify(s.splitsMs), s.summary, now, net, s.map, s.course, s.cls, owner, eventId ?? '').toArray()[0].id);
+      // (a BLOB is bound as an ArrayBuffer of exactly its bytes)
+      if (replay) this.sql.exec('INSERT INTO replays (lap_id, data, bytes) VALUES (?, ?, ?)', id, replay.slice().buffer, replay.length);
+      for (const e of d.evict) this.remove(e);
+      return id;
+    });
     const list = ranked(this.track(s.map, s.course, eventId ?? ''), s.cls);
     // removed: for the Worker (it drops their replays from the edge cache), never sent to clients
     return out({ ok: true, stored: true, id, rank: rankOf(list, id), entries: list.map(toPublic), removed: [...(d.update !== null ? [d.update] : []), ...d.evict] });

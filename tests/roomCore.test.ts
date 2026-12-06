@@ -347,6 +347,32 @@ describe('RoomCore', () => {
     ] });
   });
 
+  test('a racer can replace a half-dead socket when all room slots are occupied', () => {
+    const room = new RoomCore(() => 1000, 'field');
+    const sockets = Array.from({ length: MAX_SOCKETS }, () => new FakeSock());
+    const resume = 'a'.repeat(32);
+    const enter = (s: FakeSock, name: string, opts: object = {}) => {
+      expect(room.open(s)).toBe(true);
+      room.message(s, hello(name, { v: PROTOCOL, ...opts }));
+    };
+    const [host] = sockets;
+    enter(host, 'Ann', { resume });
+    sockets.slice(1, MAX_PLAYERS).forEach((s, i) => enter(s, `Pilot ${i}`));
+    sockets.slice(MAX_PLAYERS).forEach((s, i) => enter(s, `Watcher ${i}`, { role: 'spectator' }));
+    room.message(host, JSON.stringify({ t: 'heat_open', map: 'field', laps: 2 }));
+    const id = host.last('heat').heat.id;
+    for (const s of sockets.slice(0, MAX_PLAYERS)) room.message(s, JSON.stringify({ t: 'heat_ready', id, ready: true }));
+
+    const spectator = sockets[MAX_PLAYERS];
+    const replacement = new FakeSock();
+    enter(replacement, 'Ann', { resume });
+    expect(replacement.last('welcome')).toMatchObject({ id: 1 });
+    expect(host.last('bye')).toMatchObject({ code: 4003 });
+    expect(spectator.all('leave')).toEqual([]);
+    expect(spectator.last('heat').heat.racers[0]).toMatchObject({ id: 1, connected: true });
+    expect(room.size).toBe(MAX_SOCKETS);
+  });
+
   test('the deployed allow-list (server/wrangler.toml) admits production, real preview URLs and the desktop build only', () => {
     const toml = readFileSync(new URL('../server/wrangler.toml', import.meta.url), 'utf8');
     const prod = /^ALLOWED_ORIGINS = "([^"]+)"/m.exec(toml)![1].split(',');

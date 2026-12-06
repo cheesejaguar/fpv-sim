@@ -17,6 +17,6 @@ export function freestyleScore(back: HTMLElement, result: FreestyleResult | null
       el('h2', {}, `${result.points} points`),
       rows.length ? el('table', { class: 'gm-table', 'aria-label': 'Scored tricks' },
         el('thead', {}, el('tr', {}, ...['Time', 'Trick', 'Combo', 'Points'].map((label) => el('th', { scope: 'col' }, label)))),
-        el('tbody', {}, ...rows)) : el('p', {}, 'Repeat a roll, flip, or marked gap with a clean recovery to score.'),
-      el('button', { class: 'gm-btn primary', 'data-autofocus': true, onclick: retry }, icon('rotate'), 'Start another run')));
+        el('tbody', {}, ...rows)) : el('p', {}, 'Complete a roll, flip, or marked gap and recover without contact to score.'),
+      el('button', { type: 'button', class: 'gm-btn primary', 'data-autofocus': true, onclick: retry }, icon('rotate'), 'Start another run')));
 }

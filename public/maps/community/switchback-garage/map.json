@@ -41,6 +41,11 @@
   "indoor": [
     {"min":[-17.8,-11.8,0],"max":[17.8,11.8,8.8],"windScale":0.1}
   ],
+  "actors": [
+    {"type":"ground-station","id":"apron-relay","name":"Ground floor relay","pos":[2,-6,2.6],"link":"both","gainDbi":8},
+    {"type":"ground-station","id":"mid-relay","name":"Mid-deck relay","pos":[0,9.5,6.3],"link":"both","gainDbi":8},
+    {"type":"ground-station","id":"roof-relay","name":"Rooftop relay","pos":[9,-11,10.4],"link":"both","gainDbi":8}
+  ],
   "gates": [
     {"kind":"square","pos":[12,-7,0.53],"yawDeg":0,"width":3.2,"height":1.9,"onTop":true},
     {"kind":"square","pos":[20.5,-5,1.75],"yawDeg":0,"width":3.4,"height":1.83,"onTop":true},

@@ -69,4 +69,53 @@ describe('scored freestyle', () => {
     expect(run.active).toBe(false);
     expect(run.result).toMatchObject({ points: 150, reason: 'Time expired' });
   });
+
+  it('keeps a combo when the crossing occurs in time and the recovery finishes later', () => {
+    const second = { ...gap, id: 2, c: { x: 0, y: 0.18, z: 0 } };
+    const { run, sample } = rig([gap, second]);
+    sample({ py: -0.09 });
+    sample({ py: 0.09 });
+    for (let i = 0; i < 294; i++) sample({ py: 0.09 });
+    sample({ py: 0.25 });
+    for (let i = 0; i < 20; i++) sample({ py: 0.25 });
+    expect(run.points).toBe(450);
+    expect(run.lastTrick?.multiplier).toBe(2);
+  });
+
+  it('applies the gap cooldown only after a clean crossing is banked', () => {
+    const { run, sample } = rig([gap]);
+    sample({ py: -0.1 });
+    sample({ py: 0.1 });
+    sample({ touching: 1 });
+    sample({ py: -0.1 });
+    sample({ py: 0.1 });
+    for (let i = 0; i < 20; i++) sample({ py: 0.1 });
+    expect(run.points).toBe(150);
+  });
+
+  it('counts only actual openings crossed from the correct side', () => {
+    const flag: GateDef = { ...gap, id: 2, kind: 'flag' };
+    const dive: GateDef = { ...gap, id: 3, kind: 'dive', c: { x: 3, y: 0, z: 3 } };
+    const { run, sample } = rig([gap, flag, dive]);
+    sample({ py: -2 });
+    sample({ py: 2 }); // discontinuous position
+    sample({ py: 0.1 }, 0.03); // missing samples
+    sample({ py: -0.1 }); // wrong direction
+    for (let i = 0; i < 20; i++) sample({ py: -0.1 });
+    sample({ px: 2, py: -0.1 });
+    sample({ px: 2, py: 0.1 }); // past a flag but outside the square opening
+    for (let i = 0; i < 20; i++) sample({ px: 2, py: 0.1 });
+    expect(run.points).toBe(0);
+    sample({ px: 3, pz: 2.9 });
+    sample({ px: 3, pz: 3.1 }); // wrong direction through a dive
+    for (let i = 0; i < 20; i++) sample({ px: 3, pz: 3.1 });
+    expect(run.points).toBe(0);
+    sample({ px: 3, pz: 2.9 });
+    for (let i = 0; i < 20; i++) sample({ px: 3, pz: 2.9 });
+    expect(run.points).toBe(150);
+    sample({ py: -0.1 });
+    sample({ py: 0.1 });
+    for (let i = 0; i < 20; i++) sample({ py: 0.1 });
+    expect(run.points).toBe(300);
+  });
 });

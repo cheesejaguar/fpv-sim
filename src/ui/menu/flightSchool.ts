@@ -22,6 +22,7 @@ export interface FlightSchoolHost {
 
 const steps = [{ id: 'controls' as const, title: 'Controller setup' }, ...FLIGHT_LESSONS];
 type Step = 'controls' | FlightLessonId;
+const THROTTLE_DOWN = 1050;
 
 function controlsCheck(input: FlightSchoolHost['input']): { ready: SchoolControls | null; message: string } {
   const pad = input.active;
@@ -30,7 +31,7 @@ function controlsCheck(input: FlightSchoolHost['input']): { ready: SchoolControl
     : { ready: 'keyboard', message: 'Connect a controller and press a button on it, or continue with the keyboard.' };
   const profile = input.profileFor(pad);
   if (profile.needsSetup) return { ready: null, message: 'Controller detected. Open Controller settings to map your sticks and switches.' };
-  if (input.channels[2] > 1050) return { ready: null, message: 'Controller detected. Lower the throttle fully to finish setup.' };
+  if (input.channels[2] > THROTTLE_DOWN) return { ready: null, message: 'Controller detected. Lower the throttle fully to finish setup.' };
   return { ready: 'controller', message: 'Controller detected and throttle is fully down.' };
 }
 
@@ -111,11 +112,13 @@ export function flightSchoolScreen(host: FlightSchoolHost): HTMLElement {
     }
 
     const scenario = lesson.scenario();
-    const last = progress.lessons[lesson.id]?.last;
+    const saved = progress.lessons[lesson.id];
+    const last = saved?.last;
     const next = FLIGHT_LESSONS[FLIGHT_LESSONS.indexOf(lesson) + 1];
+    const canAdvance = saved?.completed && next;
     const error = el('p', { role: 'alert', hidden: true });
-    const availability = el('p', { role: 'status', hidden: true }, 'Connect a controller to fly this lesson.');
-    const launch = el('button', { type: 'button', class: last?.passed && next ? 'gm-btn' : 'gm-btn primary', onclick: async () => {
+    const availability = el('p', { role: 'status', hidden: true });
+    const launch = el('button', { type: 'button', class: canAdvance ? 'gm-btn' : 'gm-btn primary', onclick: async () => {
       if (pending || launch.disabled) return;
       pending = true;
       updateControls?.();
@@ -132,9 +135,14 @@ export function flightSchoolScreen(host: FlightSchoolHost): HTMLElement {
     const launchLabel = launch.querySelector('span')!;
     updateControls = () => {
       const pad = host.input.active;
-      const unavailable = touchOnly() && (!pad || host.input.profileFor(pad).needsSetup === true);
-      availability.hidden = !unavailable;
-      launch.disabled = pending || unavailable;
+      const configured = pad && !host.input.profileFor(pad).needsSetup;
+      const message = touchOnly() && !configured ? 'Connect and set up a controller to fly this lesson.'
+        : configured && host.input.channels[2] > THROTTLE_DOWN ? 'Lower your throttle fully to start.' : '';
+      if (availability.textContent !== message) availability.textContent = message;
+      availability.hidden = !message;
+      launch.disabled = !!message && !pending;
+      if (pending) launch.setAttribute('aria-disabled', 'true');
+      else launch.removeAttribute('aria-disabled');
       const label = pending ? 'Loading lesson…' : last ? 'Fly again' : 'Fly lesson';
       if (launchLabel.textContent !== label) launchLabel.textContent = label;
     };
@@ -142,12 +150,13 @@ export function flightSchoolScreen(host: FlightSchoolHost): HTMLElement {
     article.replaceChildren(
       el('h2', {}, lesson.title),
       el('p', { class: 'gm-lead' }, `${lesson.map} · Tiny Whoop · Angle mode`),
+      el('p', {}, 'If your radio has a flight mode switch, set it to Angle mode before takeoff.'),
       el('p', {}, lesson.instruction),
       el('h4', {}, 'To pass'),
       el('p', {}, lessonCriteria(scenario)),
       ...(last ? [el('p', {}, el('strong', {}, 'Last attempt. '), resultText(last, scenario))] : []),
       el('div', { class: 'gm-actions' },
-        last?.passed && next ? el('button', { type: 'button', class: 'gm-btn primary', onclick: () => { if (!pending) select(next.id, true); } }, 'Next lesson', icon('chevron')) : null,
+        canAdvance ? el('button', { type: 'button', class: 'gm-btn primary', onclick: () => { if (!pending) select(canAdvance.id, true); } }, 'Next lesson', icon('chevron')) : null,
         launch),
       availability, error,
       ...(demo ? [demo] : []),
@@ -170,7 +179,7 @@ function controlsTable(): HTMLElement {
     ['Yaw', 'Left stick left / right', 'A / D'],
     ['Pitch and roll', 'Right stick', 'Arrow keys'],
     ['Arm', 'RB / R1 or mapped switch', 'Space'],
-    ['Angle mode', 'LB / L1 or mapped switch', '3'],
+    ['Angle mode', 'Cycle with LB / L1 or use the mapped switch', '3'],
   ];
   return el('table', { class: 'gm-table-lite' },
     el('thead', {}, el('tr', {}, ...['Action', 'Controller', 'Keyboard'].map((title) => el('th', { scope: 'col' }, title)))),

@@ -73,6 +73,7 @@ export class TrainingSession {
       if (!ctx.menuOpen) onFinish?.(result);
     };
     const prepare = () => {
+      ctx.flightSchool = true;
       ctx.input.modeIdx = MODE_ANGLE;
       ctx.input.keyboard.modeIdx = MODE_ANGLE;
       ctx.input.keyboard.thr = 0;
@@ -113,7 +114,7 @@ export class TrainingSession {
     this.off?.(); this.off = null;
     this.running = false;
     const ctx = this.deps.ctx;
-    ctx.trainingTarget = null; ctx.trainingHud = undefined;
+    ctx.trainingTarget = null; ctx.trainingHud = undefined; ctx.flightSchool = false;
     this.onChange?.();
   }
 

@@ -385,7 +385,7 @@ export type FromWorker =
    * After every map load: `id` is the map the physics now flies, `requested` the one asked for;
    * ok = false: it failed and the worker fell back to `id`, so the renderer must follow.
    */
-  | { type: 'mapLoaded'; id: string; requested: string; ok: boolean; error?: string }
+  | { type: 'mapLoaded'; id: string; requested: string; courseId: string; spawnId: string; ringHead: number; ok: boolean; error?: string }
   /** the machine can't keep real time: the worker lowered the physics rate */
   | { type: 'overload'; simRate: number; physicsHz: number }
   | { type: 'bbl'; id: number; data: ArrayBuffer; sessions: number }

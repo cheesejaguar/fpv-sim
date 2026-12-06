@@ -71,6 +71,10 @@ export interface AppCtx {
   // world + quad (rebuilt on map / drone changes)
   build: DroneBuild;
   map: MapDef;
+  /** The renderer and worker have both installed the selected map, course and spawn. */
+  mapReady: boolean;
+  /** Room poses must come from a sample the worker wrote after installing the selected map. */
+  mapRingHead: number;
   world: PrimitiveWorld;
   scene: SceneBundle;
   drone: DroneModel;
@@ -100,6 +104,7 @@ export interface AppCtx {
   /** a training drill in progress: its HUD card (hover drills) and the marker to draw (ENU, m) */
   trainingHud?: () => import('../ui/hud/hud').DrillInfo | null;
   trainingTarget?: { x: number; y: number; z: number; radius: number } | null;
+  flightSchool?: boolean;
   /** called right after the FPV camera captured and presented a new frame (the dataset recorder) */
   onCameraFrame?: (f: CameraFrame) => void;
   /** where the pilot stands (ENU), for the video link, audio and line-of-sight view */
@@ -107,6 +112,7 @@ export interface AppCtx {
   race: RaceState;
   drill: DrillState;
   freestyle?: FreestyleRun;
+  freestyleMode?: boolean;
   /** personal bests + the global lap leaderboard */
   lb: LapBoard;
   /** records every timed lap for its replay */

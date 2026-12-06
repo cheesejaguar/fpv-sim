@@ -2,6 +2,7 @@
 // reaches the directory and storage (hello flood, debounce, private rooms), hibernation restore,
 // empty-room cleanup, and the Worker's /rooms cache and upgrade gates.
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
+import { HEAT_RECONNECT_MS } from '../server/src/roomCore';
 import { HEAT_COUNTDOWN_MS, HEAT_DURATION_MS, PROTOCOL } from '../src/net/protocol';
 
 // index.ts is typed against @cloudflare/workers-types (server/ only): load it untyped so the app's
@@ -36,8 +37,9 @@ class FakeStorage {
 }
 class FakeState {
   storage = new FakeStorage(); sockets: FakeWs[] = []; auto: any = null;
+  keepClosing = false;
   acceptWebSocket(ws: FakeWs) { this.sockets.push(ws); }
-  getWebSockets() { return this.sockets.filter((s) => !s.closed); }
+  getWebSockets() { return this.sockets.filter((s) => this.keepClosing || !s.closed); }
   setWebSocketAutoResponse(p: unknown) { this.auto = p; }
   async blockConcurrencyWhile<T>(fn: () => Promise<T>) { return fn(); }
 }
@@ -138,14 +140,14 @@ describe('Room durable object', () => {
     expect(quiet.closed?.code).toBe(4008);
   });
 
-  test('oversized messages close the socket with 1009 before anything is stored or answered', async () => {
+  test('oversized messages close the socket with 1009 without storing or answering their payload', async () => {
     const { r, join } = await room();
     const a = await join('Ann', HOST), b = await join('Bo');
-    const att = JSON.stringify(b.att), sent = b.sent.length;
+    const sent = b.sent.length;
     await r.webSocketMessage(b, hello('x'.repeat(2000)));
     expect(b.closed?.code).toBe(1009);
     expect(b.sent.length).toBe(sent);
-    expect(JSON.stringify(b.att)).toBe(att);
+    expect(b.att).toBeNull();
     expect(a.last('leave')).toEqual({ t: 'leave', id: 2 });
     const c = await join('Cy');
     await r.webSocketMessage(c, new ArrayBuffer(4096));
@@ -185,6 +187,69 @@ describe('Room durable object', () => {
     const b = await join('Bo', { room: { name: 'Fresh', public: true } });
     expect(b.last('welcome').map).toBeNull();
     expect(e.calls[2].body).toMatchObject({ name: 'Fresh', host: 'Bo' });
+  });
+
+  test('a new room can host and keep its state while the old directory removal is pending', async () => {
+    const { r, state, e, join } = await room();
+    const a = await join('Ann', { ...HOST, map: 'field' });
+    const lobby = e.env.LOBBY.get();
+    const fetch = lobby.fetch;
+    let start!: () => void, release!: () => void;
+    const started = new Promise<void>((resolve) => { start = resolve; });
+    const removing = new Promise<void>((resolve) => { release = resolve; });
+    lobby.fetch = async (url: string, init: RequestInit) => {
+      if (url.endsWith('/remove')) { start(); await removing; }
+      return fetch(url, init);
+    };
+    const closing = r.webSocketClose(a);
+    await started;
+    const b = new FakeWs();
+    await r.accept(b, 'ABCDE', null);
+    const joining = r.webSocketMessage(b, hello('Bo', { map: 'bando', room: { name: 'Fresh', public: true } }));
+    await Promise.resolve();
+    release();
+    await Promise.all([closing, joining]);
+    expect(b.last('welcome')).toMatchObject({ id: 1, map: 'bando', players: [] });
+    expect(state.storage.data.get('map')).toBe('bando');
+    expect(state.storage.alarm).not.toBeNull();
+    expect(e.calls.map((c) => c.path)).toEqual(['/upsert', '/remove', '/upsert']);
+    expect(e.calls[2].body).toMatchObject({ name: 'Fresh', host: 'Bo' });
+  });
+
+  test('a persisted racer whose socket disappeared before wake has a reconnect deadline', async () => {
+    const { r, state, e, join } = await room();
+    const a = await join('Ann', { v: PROTOCOL, map: 'field', resume: 'a'.repeat(32) });
+    const watcher = await join('Watcher', { v: PROTOCOL, role: 'spectator' });
+    await r.webSocketMessage(a, JSON.stringify({ t: 'heat_open', map: 'field', laps: 2 }));
+    await r.webSocketMessage(a, JSON.stringify({ t: 'heat_ready', id: a.last('heat').heat.id, ready: true }));
+    const start = 1_000_000 + HEAT_COUNTDOWN_MS;
+    await fire(r, state, start);
+    a.close(1006); // the socket is absent from the restored roster before its close event can be delivered
+    vi.setSystemTime(start + 10_000);
+    const { r: woke } = await room(state, e);
+    await woke.webSocketMessage(watcher, '{"t":"heat_clock","c":0}');
+    expect(watcher.last('heat').heat.racers[0]).toMatchObject({ connected: false, dnf: false });
+    expect(state.storage.alarm).toBe(start + 10_000 + HEAT_RECONNECT_MS);
+    await fire(woke, state, state.storage.alarm!);
+    expect(watcher.last('heat').heat).toMatchObject({ phase: 'finished', racers: [{ dnf: true }] });
+  });
+
+  test('wake ignores a replaced socket even while its close handshake is pending', async () => {
+    const { r, state, e, join } = await room();
+    state.keepClosing = true;
+    const token = 'a'.repeat(32);
+    const a = await join('Ann', { v: PROTOCOL, map: 'field', resume: token });
+    const watcher = await join('Watcher', { v: PROTOCOL, role: 'spectator' });
+    await r.webSocketMessage(a, JSON.stringify({ t: 'heat_open', map: 'field', laps: 2 }));
+    await r.webSocketMessage(a, JSON.stringify({ t: 'heat_ready', id: a.last('heat').heat.id, ready: true }));
+    const replacement = await join('Ann', { v: PROTOCOL, resume: token });
+    expect(replacement.last('welcome').id).toBe(1);
+    const { r: woke } = await room(state, e);
+    await woke.webSocketClose(a, 4003);
+    await woke.webSocketMessage(replacement, JSON.stringify({ t: 'heat_clock', c: 10 }));
+    expect(watcher.last('leave')).toBeUndefined();
+    expect(watcher.last('heat').heat.racers[0]).toMatchObject({ id: 1, connected: true });
+    expect(replacement.last('heat_clock')).toMatchObject({ c: 10 });
   });
 
   test('heat alarms survive a hibernation and a pilot can reclaim the last flight after disconnecting', async () => {

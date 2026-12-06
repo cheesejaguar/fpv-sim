@@ -124,6 +124,21 @@ export class Hud {
 
   setVisible(v: boolean) { if (v !== this.visible) { this.visible = v; this.root.style.display = v ? '' : 'none'; if (v) this.relayout = true; } }
 
+  freestyle(seconds: number, points: number, detail: string) {
+    const sig = `freestyle|${seconds}|${points}|${detail}`;
+    if (sig !== this.raceSig) {
+      this.raceSig = sig;
+      this.drillEls = null;
+      this.raceEl.className = 'card race';
+      this.raceEl.replaceChildren(
+        el('div', { class: 'lap' }, el('span', { class: 'k' }, 'FREESTYLE'), el('span', { class: 'v sm' }, `${seconds} s`)),
+        el('dl', {}, el('dt', {}, 'Points'), el('dd', {}, String(points))),
+        ...(detail ? [el('div', { class: 'gate' }, detail)] : []));
+      this.w.race.dirty = true;
+    }
+    this.show('race', true);
+  }
+
   race(r: RaceInfo | null, d: DrillInfo | null, now = performance.now()) {
     if (d) {
       // the drill card is built once, then only its texts change (they tick 10+ times a second)

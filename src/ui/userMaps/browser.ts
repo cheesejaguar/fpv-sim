@@ -5,6 +5,7 @@ import { FREESTYLE_COURSE, MAP_FILTERS, matchesMapFilter, type CourseSummary, ty
 import { hasMap, MAPS, preloadMap } from '../../maps/maps';
 import { cachedUserMaps, fetchUserMap, isUserMapId, listUserMaps, loadMapFavorites, parseMapRef, previewUrl, removeCachedUserMap, saveMapFavorites, shareLink, userMapInfo, type CachedUserMap, type MapFavorite, type UserMapSummary } from '../../net/userMaps';
 import { el, openModal } from '../dom';
+import { focusEl } from '../menu/nav';
 import { consentDialog, disclaimerAccepted, notice, reportDialog, userBadge } from './dialogs';
 
 const kib = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MiB` : `${Math.max(1, Math.round(n / 1024))} KiB`);
@@ -81,7 +82,9 @@ export function openUserMapBrowser(o: { current?: string; onPick(id: string): vo
   const close = () => { clearTimeout(qTimer); seq++; modal.close(); };
   const status = el('p', { class: 'um-status', role: 'status', 'aria-live': 'polite' });
   const list = el('div', { class: 'um-list' });
-  const more = el('button', { class: 'gm-btn ghost', hidden: true, onclick: () => void fill(false) }, 'Load more');
+  const more = el('button', { class: 'gm-btn ghost', hidden: true, onclick: () => {
+    if (!more.hasAttribute('aria-disabled')) void fill(false);
+  } }, 'Load more');
   const q = el('input', { class: 'gm-input', type: 'search', placeholder: 'Search by name or author', 'aria-label': 'Search community maps', maxlength: 64 });
   const ref = el('input', { class: 'gm-input', placeholder: 'User map ID or link', 'aria-label': 'User map ID or link', spellcheck: 'false', autocomplete: 'off' });
   let tab: Tab = lastTab, mode: MapFilter | undefined, cursor: string | null = null, seq = 0;
@@ -91,7 +94,7 @@ export function openUserMapBrowser(o: { current?: string; onPick(id: string): vo
 
   const tabs = el('div', { class: 'gm-tabs um-tabs', role: 'group', 'aria-label': 'Map source' });
   for (const [id, label] of TABS) {
-    const btn = el('button', { class: 'gm-tab', 'aria-pressed': String(tab === id), onclick: () => {
+    const btn = el('button', { class: 'gm-tab', 'data-autofocus': tab === id, 'aria-pressed': String(tab === id), onclick: () => {
       tab = lastTab = id;
       tabs.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
       btn.setAttribute('aria-pressed', 'true');
@@ -115,7 +118,7 @@ export function openUserMapBrowser(o: { current?: string; onPick(id: string): vo
     const done = isUserMapId(id) ? () => {} : busy('Loading the map…');
     try {
       await preloadMap(id);
-      return modal.root.isConnected;
+      return modal.root.isConnected && !modal.root.closest('.gm.hidden');
     } catch (e) {
       done();
       await notice('Map unavailable', String((e as Error)?.message ?? e));
@@ -123,17 +126,18 @@ export function openUserMapBrowser(o: { current?: string; onPick(id: string): vo
     } finally { done(); }
   };
 
-  const useMap = async (id: string, known?: UserMapSummary, launch?: Omit<CommunityLaunch, 'mapId'>, closeDetails?: () => void) => {
+  const useMap = async (id: string, known?: UserMapSummary, launch?: Omit<CommunityLaunch, 'mapId'>, details?: ReturnType<typeof openModal>) => {
     if (opening) return;
     opening = true;
     try {
-      if (!(await prepare(id, known))) return;
-      if (launch?.mode === 'race') {
+      if (!(await prepare(id, known)) || (details && !details.root.isConnected)) return;
+      if (launch?.mode === 'race' || launch?.mode === 'freestyle') {
         const map = MAPS[id]();
         const gates = launch.courseId ? map.courses?.find((course) => course.id === launch.courseId)?.gates : map.gates;
-        if (!gates?.length) { await notice('Course unavailable', 'The loaded map has no gates for this course.'); return; }
+        const available = launch.mode === 'freestyle' ? gates?.some((gate) => gate.kind !== 'flag') : gates?.length;
+        if (!available) { await notice('Course unavailable', 'The loaded map has no usable openings for this course.'); return; }
       }
-      closeDetails?.();
+      details?.close();
       close();
       if (launch && o.onLaunch) await o.onLaunch({ mapId: id, ...launch });
       else o.onPick(id);
@@ -146,23 +150,38 @@ export function openUserMapBrowser(o: { current?: string; onPick(id: string): vo
     const detail = el('div', { class: 'gm-modal-card um-detail' });
     const dismiss = () => details.close();
     const renderDetails = () => {
+      const back = el('button', { class: 'gm-btn ghost', 'data-autofocus': true, onclick: dismiss }, 'Back');
       const actions = el('div', { class: 'gm-actions' },
-        el('button', { class: 'gm-btn ghost', 'data-autofocus': true, onclick: dismiss }, 'Back'),
-        el('button', { class: 'gm-btn', onclick: () => void useMap(m.id, m.summary, undefined, dismiss) }, 'Select map'),
-        o.onLaunch ? el('button', { class: 'gm-btn primary', onclick: () => void useMap(m.id, m.summary, { mode: 'free', courseId: '' }, dismiss) }, 'Free flight') : null);
+        el('button', { class: 'gm-btn', onclick: () => void useMap(m.id, m.summary, undefined, details) }, 'Select map'),
+        o.onLaunch ? el('button', { class: 'gm-btn primary', onclick: () => void useMap(m.id, m.summary, { mode: 'free', courseId: '' }, details) }, 'Free flight') : null);
       const courseList = el('div', { class: 'um-courses' });
       if (m.courses === undefined) {
         const load = el('button', { class: 'gm-btn sm', onclick: async () => {
           if (opening) return;
           opening = true;
-          load.disabled = true;
+          const lookingWithPad = load.classList.contains('is-focus');
+          load.setAttribute('aria-disabled', 'true');
+          load.textContent = 'Loading course details…';
           try {
             if (!(await prepare(m.id, m.summary)) || !details.root.isConnected) return;
             const { info } = await fetchUserMap(m.id);
+            if (!details.root.isConnected) return;
             m = { ...m, ...info, preview: info.preview ? previewUrl(m.id) : undefined };
+            if (m.summary) m.summary = { ...m.summary, ...info };
+            if (favorites.some((favorite) => favorite.id === m.id)) {
+              favorites = favorites.map((favorite) => favorite.id === m.id ? favoriteRecord(m) : favorite);
+              saveMapFavorites(favorites);
+            }
             renderDetails();
-            detail.querySelector<HTMLElement>('[data-autofocus]')?.focus();
-          } finally { opening = false; load.disabled = false; }
+            const firstAction = detail.querySelector<HTMLElement>('.um-courses button, .um-courses ~ .gm-actions button');
+            if (firstAction && lookingWithPad) focusEl(firstAction);
+            else firstAction?.focus();
+          } catch (e) { await notice('Course details unavailable', String((e as Error)?.message ?? e)); }
+          finally {
+            opening = false;
+            load.removeAttribute('aria-disabled');
+            load.textContent = 'Load course details';
+          }
         } }, 'Load course details');
         courseList.append(load);
       } else if (!m.courses.length) courseList.append(el('p', { class: 'ts' }, 'No timed courses.'));
@@ -172,10 +191,10 @@ export function openUserMapBrowser(o: { current?: string; onPick(id: string): vo
           el('strong', {}, course.name),
           el('div', { class: 'ts' }, `${course.gates} ${freestyle ? 'marked openings' : course.gates === 1 ? 'gate' : 'gates'}${course.spawn ? ` · Start at ${course.spawn}` : ''}`)),
         o.onLaunch ? el('button', { class: 'gm-btn sm primary', 'aria-label': `${freestyle ? 'Fly' : 'Race'} ${course.name}`,
-          onclick: () => void useMap(m.id, m.summary, { mode: freestyle ? 'freestyle' : 'race', courseId: course.id }, dismiss) }, freestyle ? 'Score gaps' : 'Race') : null));
+          onclick: () => void useMap(m.id, m.summary, { mode: freestyle ? 'freestyle' : 'race', courseId: course.id }, details) }, freestyle ? 'Score gaps' : 'Race') : null));
       }
       const copyButton = el('button', { class: 'gm-btn sm ghost', onclick: () => void copy(shareLink(m.id), copyButton) }, 'Copy link');
-      detail.replaceChildren(...[el('h2', {}, m.name), preview(m), el('p', { class: 'ts' }, `By ${m.author} · ${m.license}${m.version ? ` · v${m.version}` : ''}`),
+      detail.replaceChildren(...[back, el('h2', {}, m.name), preview(m), el('p', { class: 'ts' }, `By ${m.author} · ${m.license}${m.version ? ` · v${m.version}` : ''}`),
         isUserMapId(m.id) ? userBadge() : null, m.description ? el('p', {}, m.description) : null,
         el('h3', {}, 'Courses'), courseList,
         isUserMapId(m.id) ? el('div', { class: 'um-row' }, copyButton, el('button', { class: 'gm-btn sm ghost', onclick: () => void reportDialog(m) }, 'Report'),
@@ -199,7 +218,15 @@ export function openUserMapBrowser(o: { current?: string; onPick(id: string): vo
       favorites = isFavorite() ? favorites.filter((item) => item.id !== m.id) : [favoriteRecord(m), ...favorites].slice(0, 100);
       saveMapFavorites(favorites);
       markFavorite();
-      if (tab === 'favorites') void fill(true);
+      if (tab === 'favorites') {
+        const card = favorite.closest('.um-card')!;
+        const adjacent = (card.nextElementSibling ?? card.previousElementSibling)?.querySelector<HTMLElement>('.um-star');
+        const target = adjacent ?? tabs.querySelector<HTMLElement>('[aria-pressed="true"]');
+        if (favorite.classList.contains('is-focus')) focusEl(target);
+        else target?.focus();
+        card.remove();
+        if (!list.childElementCount) status.textContent = q.value.trim() || mode ? 'No matching maps.' : 'Favorite maps to find them here.';
+      }
     } });
     markFavorite();
     const race = mode !== 'freestyle' ? m.courses?.find((course) => course.id !== FREESTYLE_COURSE) : undefined;
@@ -219,9 +246,10 @@ export function openUserMapBrowser(o: { current?: string; onPick(id: string): vo
   };
 
   const fill = async (reset: boolean) => {
+    clearTimeout(qTimer);
     const n = ++seq;
-    if (reset) { cursor = null; list.replaceChildren(); }
-    more.hidden = true;
+    if (reset) { cursor = null; list.replaceChildren(); more.hidden = true; }
+    more.setAttribute('aria-disabled', 'true');
     status.textContent = 'Loading…';
     const source = tab, search = q.value.trim(), filter = mode;
     const [cached, remote] = await Promise.all([
@@ -229,6 +257,7 @@ export function openUserMapBrowser(o: { current?: string; onPick(id: string): vo
       source === 'new' || source === 'popular' ? listUserMaps({ sort: source, cursor, q: search, mode: filter }) : null,
     ]);
     if (n !== seq) return;
+    more.removeAttribute('aria-disabled');
     const cache = new Map(cached.map((m) => [m.id, fromCache(m)]));
     const withCache = (m: LibraryMap): LibraryMap => {
       const local = cache.get(m.id);
@@ -250,12 +279,19 @@ export function openUserMapBrowser(o: { current?: string; onPick(id: string): vo
       maps = maps.filter((m) => (!filter || matchesMapFilter(m, filter)) && (!term || m.name.toLowerCase().includes(term) || m.author.toLowerCase().includes(term)));
     }
     const present = new Set([...list.children].map((node) => (node as HTMLElement).dataset.mapId));
+    let firstNew: HTMLElement | undefined;
     for (const m of maps) {
       if (present.has(m.id)) continue;
       const tile = mapCard(m);
+      firstNew ??= tile;
       tile.dataset.mapId = m.id;
       present.add(m.id);
       list.append(tile);
+    }
+    if (document.activeElement === more) {
+      const target = firstNew?.querySelector('button') ?? (!cursor ? ref : null);
+      if (target && more.classList.contains('is-focus')) focusEl(target);
+      else target?.focus();
     }
     more.hidden = !cursor;
     status.textContent = list.childElementCount ? '' : search || filter ? (cursor ? 'No matches on this page.' : 'No matching maps.') :
@@ -276,7 +312,7 @@ export function openUserMapBrowser(o: { current?: string; onPick(id: string): vo
   card.append(
     el('h2', {}, 'Community maps'), tabs, el('div', { class: 'um-row um-toolbar' }, q, filters), status, list, more,
     el('div', { class: 'um-link' }, ref, el('button', { class: 'gm-btn', onclick: openRef }, 'Open link')),
-    el('div', { class: 'gm-actions' }, el('button', { class: 'gm-btn ghost', 'data-autofocus': true, onclick: close }, 'Close')));
+    el('div', { class: 'gm-actions' }, el('button', { class: 'gm-btn ghost', onclick: close }, 'Close')));
   const modal = openModal({ label: 'Community maps', card, onCancel: close, className: 'um' });
   void fill(true);
 }

@@ -1,6 +1,6 @@
-import { initialsAllowed } from '../../server/src/leaderboardCore';
+import { initialsAllowed, parseLapTime, trackKey } from '../../server/src/leaderboardCore';
 import { MAX_REPLAY_BYTES } from '../../server/src/replayFormat';
-import { weeklyMatch, type WeeklyEvent } from '../../server/src/weeklyCore';
+import { weeklyMatch, weeklyOpen, type WeeklyEvent } from '../../server/src/weeklyCore';
 import { submitWeeklyLap, type LapSubmission, type SubmitResult } from '../net/leaderboard';
 import { leaderboardClientId, roundLap, type LapResult } from './leaderboard';
 import { KEYS, save, type KV } from './persist';
@@ -47,9 +47,10 @@ export class WeeklyTrials {
 
   onLap(lap: LapResult) {
     const attempt = this.attempt;
-    if (!this.active || !attempt || lap.invalid || !lap.replay || !weeklyMatch(attempt.event, lap)) return;
+    if (!this.active || !attempt || lap.invalid || !lap.replay || !weeklyMatch(attempt.event, lap) || !weeklyOpen(attempt.event, lap.date)) return;
     const time = roundLap(lap.lapMs, lap.splitsMs);
     if (attempt.best && time.lapMs >= attempt.best.lapMs) return;
+    if ('error' in parseLapTime(trackKey(lap.map, lap.course), lap.cls, time.lapMs, time.splitsMs)) return;
     attempt.processing++;
     this.changed();
     void lap.replay.catch(() => null).then((replay) => {

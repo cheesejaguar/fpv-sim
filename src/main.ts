@@ -8,7 +8,7 @@ import { ApiHost } from './app/apiHost';
 import { WorkerBridge } from './app/bridge';
 import { opsEventText } from './app/opsText';
 import { AppCtx, makeLog } from './app/context';
-import { initDvr } from './app/dvr';
+import type { Dvr } from './app/dvr';
 import { parseReplayLink } from './app/replayLink';
 import type { FreestyleEnd } from './app/freestyle';
 import { startFrameLoop } from './app/frameLoop';
@@ -48,7 +48,7 @@ import { Blackbox } from './ui/blackbox';
 import { el } from './ui/dom';
 import { EASY_SPEC, GameMenu, GameMode } from './ui/menu/gameMenu';
 import { inviteLink, loadPilot, multiplayerPanel } from './ui/multiplayerPanel';
-import { createShared, newestTime, R, REC, sampleRing, SimSettings } from './worker/shared';
+import { createShared, newestTime, R, REC, sampleRing, SimSettings, type FromWorker } from './worker/shared';
 
 // debugging handle window.__fpv (installed at the end): in dev builds, with ?debug in the URL, or
 // after localStorage.setItem('fpv-debug', '1'). Read now: joining an invite link rewrites the URL.
@@ -86,6 +86,9 @@ const view0: ViewSettings = load(KEYS.view, validView);
 // Worker + shared memory
 const sh = createShared();
 const bridge = new WorkerBridge();
+type MapLoaded = Extract<FromWorker, { type: 'mapLoaded' }>;
+let startupMap: MapLoaded | undefined;
+bridge.onMessage = (m) => { if (m.type === 'mapLoaded') startupMap = m; };
 onBeforeReset(() => bridge.worker.terminate()); // it holds the EEPROM database open
 onBeforeReset(() => { clearTimeout(saveTimer); unsaved.clear(); }); // a pending save must not bring settings back
 bridge.send({ type: 'init', sab: sh.sab, spec: spec0, settings: sim0 });
@@ -126,7 +129,7 @@ const makeDroneModel = (b: DroneBuild) => buildDroneMesh(b.spec, b.info, b.param
 const logLines: string[] = [];
 const ctx: AppCtx = {
   spec: spec0, sim: sim0, view: view0,
-  build: build0, map: map0, world: new PrimitiveWorld(map0), scene: buildScene(map0, { timeOfDay: view0.timeOfDay }), drone: makeDroneModel(build0),
+  build: build0, map: map0, mapReady: false, mapRingHead: 0, world: new PrimitiveWorld(map0), scene: buildScene(map0, { timeOfDay: view0.timeOfDay }), drone: makeDroneModel(build0),
   mountQ: cameraMountQuat(spec0.cameraUptiltDeg),
   sh, send: bridge.send, renderer,
   fpv: new FpvCamera(renderer, view0.cubeSize || autoCubeSize(build0.info.components.video, view0.renderScale)), osd: new OsdRenderer(), link: new VideoLink(), audio: new MotorAudio(),
@@ -162,6 +165,7 @@ bridge.onMessage = (m) => {
     case 'log': ctx.log(m.text); apiHost.onLog(m.text); break;
     case 'opsEvent': ctx.log(opsEventText(m.e)); apiHost.onOps(m.e); break;
     case 'gate': {
+      if (!ctx.mapReady) break;
       if (!roomControlsLocked() && gameMenu.activeMode !== 'freestyle') {
         const lap = onGate(ctx, m.gate, m.t);
         if (lap) {
@@ -176,7 +180,7 @@ bridge.onMessage = (m) => {
     case 'detect': if (m.on) ctx.log(`Detected by ${m.name}`); break; // (the HUD alert reads the shared flags)
     case 'spectrum': spectrum.onSpectrum(m.spec); break;
     case 'runState': ctx.run = { active: m.active, seed: m.seed ?? ctx.run.seed, reason: m.reason }; if (!m.active && m.reason) ctx.log(`Reproducible run ended: ${m.reason}`); break;
-    case 'mapLoaded': onWorkerMap(m.id, m.requested, m.ok, m.error); break;
+    case 'mapLoaded': onWorkerMap(m); break;
     case 'overload': {
       // the worker already flies at the lower rate: settings follow, so later messages don't undo it,
       // but it is not saved: a slow moment (a busy tab, a first visit's downloads) must not lower the
@@ -190,8 +194,8 @@ bridge.onMessage = (m) => {
 
 // ---------------------------------------------------------------------------------------------
 // Settings changes
-let freestyleLaunch = 0;
-function stopFreestyle(reason: FreestyleEnd) { ++freestyleLaunch; ctx.freestyle?.end(reason); }
+let pendingFreestyle: { start?: () => void } | null = null;
+function stopFreestyle(reason: FreestyleEnd) { pendingFreestyle = null; ctx.freestyle?.end(reason); }
 function sendReset(fullBattery = false) {
   stopFreestyle('Reset');
   ctx.input.disarm(); onRespawn(ctx); apiHost.onRespawn();
@@ -208,8 +212,10 @@ const apiHost = new ApiHost({
   ctx,
   applySim: (s) => applySim(s),
   applySpec: (s) => applySpec(s),
-  respawn: (full) => sendReset(full),
-  teleport: (p, yawDeg) => teleport(p, yawDeg),
+  assertCanReset: assertFlightSetup,
+  waitForMap: waitForSelectedMap,
+  respawn: (full) => { assertRoomControls(); sendReset(full); },
+  teleport: (p, yawDeg) => { assertFlightSetup(); teleport(p, yawDeg); },
   cliBatch: (lines) => bridge.cliBatch(lines),
   sync: () => bridge.sync(),
   setOps: (config) => bridge.setOps(config),
@@ -224,15 +230,18 @@ const apiHost = new ApiHost({
 
 let specSeq = 0;
 function applySpec(s: DroneSpec) {
-  garage?.leave();
+  if (garage?.switching) throw new Error('Wait for the current garage build switch to finish.');
+  if (!ctx.flightSchool) garage?.leave();
   ctx.input.disarm();
   ctx.send({ type: 'spec', spec: s });
   adoptSpec(s);
 }
 function adoptSpec(s: DroneSpec) {
+  trials?.stop();
   stopFreestyle('Flight changed');
   ctx.replay?.close(); // a replay on screen puts the live quad back first
-  ctx.spec = s; store(KEYS.spec, s);
+  ctx.spec = s;
+  if (!ctx.flightSchool) store(KEYS.spec, s);
   ctx.mountQ = cameraMountQuat(s.cameraUptiltDeg);
   // the rendered quad: a prop whose precomputed BEMT table isn't here yet waits for it (a short
   // download) instead of building it on the main thread (~1.2 s); the newest spec wins
@@ -251,8 +260,35 @@ function showBuild(s: DroneSpec) {
 }
 
 let applyingRoomMap = false;
-let heatRules: { key: string; map: string; previous: Pick<SimSettings, 'timeScale' | 'wind'> } | null = null;
+let heatRules: { key: string; map: string; prepared: boolean; previous: Pick<SimSettings, 'timeScale' | 'wind'> } | null = null;
 const heatWind = { speed: 0, direction: 0, turbulence: 0, gusts: 0 };
+const mapKey = (id: string, course = '', spawn = '') => `${id}/${course}/${spawn}`;
+const selectedMapKey = () => mapKey(ctx.sim.mapId, ctx.sim.courseId, ctx.sim.spawnId);
+let renderedMapKey = selectedMapKey(), workerMapKey = '';
+const mapReadyListeners = new Set<() => void>();
+function updateMapReadiness() {
+  const selected = selectedMapKey();
+  ctx.mapReady = workerMapKey === selected && renderedMapKey === selected;
+  for (const listener of mapReadyListeners) listener();
+}
+
+function waitForSelectedMap() {
+  const expected = selectedMapKey();
+  return new Promise<void>((resolve, reject) => {
+    const finish = (reason?: string) => {
+      clearTimeout(timer);
+      mapReadyListeners.delete(check);
+      if (reason) reject(new Error(reason)); else resolve();
+    };
+    const check = () => {
+      if (selectedMapKey() !== expected) finish('The flight map changed while the course was loading.');
+      else if (ctx.mapReady) finish();
+    };
+    const timer = setTimeout(() => finish('The simulator did not finish loading the course.'), 15_000);
+    mapReadyListeners.add(check);
+    check();
+  });
+}
 /** Rebuild the rendered scene of the current map (new map, or the time of day changed). */
 function rebuildScene() {
   ctx.replay?.close();
@@ -264,6 +300,8 @@ function showMap(id: string) {
   ctx.map = withSpawn(withCourse(MAPS[id](), ctx.sim.courseId), ctx.sim.spawnId); ctx.world = new PrimitiveWorld(ctx.map);
   rebuildScene();
   resetLaps(ctx);
+  renderedMapKey = selectedMapKey();
+  updateMapReadiness();
 }
 function applySim(s: SimSettings, reloadMap = false) {
   if (heatRules) s = { ...s, mapId: heatRules.map, courseId: '', spawnId: '', timeScale: 1, wind: heatWind };
@@ -272,10 +310,13 @@ function applySim(s: SimSettings, reloadMap = false) {
   }
   const shown = ctx.map.id; // what is on screen (and what the physics flew so far)
   const mapChanged = reloadMap || s.mapId !== ctx.sim.mapId || (s.courseId ?? '') !== (ctx.sim.courseId ?? '') || (s.spawnId ?? '') !== (ctx.sim.spawnId ?? '');
-  if (mapChanged || s.timeScale !== ctx.sim.timeScale) stopFreestyle('Flight changed');
+  if (mapChanged) { ctx.mapReady = false; workerMapKey = ''; }
+  if (mapChanged || s.timeScale !== ctx.sim.timeScale) { stopFreestyle('Flight changed'); trials?.stop(); }
   // the pilot picked another physics rate: that one is theirs (and the governor's no longer applies)
   if (s.physicsHz !== ctx.sim.physicsHz) { chosenHz = s.physicsHz; governedHz = null; }
-  ctx.sim = s; storeSim(heatRules ? { ...s, ...heatRules.previous } : s);
+  ctx.sim = s;
+  if (!ctx.flightSchool) storeSim(heatRules ? { ...s, ...heatRules.previous } : s);
+  if (mapChanged) updateMapReadiness();
   // loading is async (Quake maps fetch their sources): remember now whether the room asked for it
   const fromRoom = applyingRoomMap;
   if (mapChanged) void preloadMap(s.mapId).then(() => {
@@ -286,17 +327,24 @@ function applySim(s: SimSettings, reloadMap = false) {
     if (ctx.sim.mapId !== s.mapId) return;
     // physics and render must never disagree: stay on the map on screen and send the worker back to it
     ctx.log(`Map ${s.mapId} failed to load (${(e as Error)?.message ?? e}); staying on ${ctx.map.name}`);
-    ctx.sim = { ...ctx.sim, mapId: hasMap(shown) ? shown : 'field' }; storeSim(ctx.sim);
+    ctx.sim = { ...ctx.sim, mapId: hasMap(shown) ? shown : 'field' };
+    if (!ctx.flightSchool) storeSim(ctx.sim);
+    updateMapReadiness();
     if (ctx.sim.mapId !== ctx.map.id) showMap(ctx.sim.mapId);
     ctx.send({ type: 'settings', settings: { ...ctx.sim, paused: ctx.menuOpen } });
   });
   ctx.send({ type: 'settings', settings: { ...s, paused: ctx.menuOpen } });
 }
 /** The worker reports which map its physics actually loaded: the renderer follows its fallback. */
-function onWorkerMap(id: string, requested: string, ok: boolean, error?: string) {
-  if (id === ctx.sim.mapId) return; // physics flies what we show (or are about to)
+function onWorkerMap({ id, requested, courseId, spawnId, ringHead, ok, error }: MapLoaded) {
+  workerMapKey = mapKey(id, courseId, spawnId);
+  ctx.mapRingHead = ringHead;
+  updateMapReadiness();
+  if (id === ctx.sim.mapId) return;
   if (!ok && requested === ctx.sim.mapId) {
-    ctx.sim = { ...ctx.sim, mapId: id }; storeSim(ctx.sim);
+    ctx.sim = { ...ctx.sim, mapId: id };
+    if (!ctx.flightSchool) storeSim(ctx.sim);
+    updateMapReadiness();
     void preloadMap(id).then(() => {
       if (ctx.sim.mapId !== id) return;
       showMap(id);
@@ -339,7 +387,12 @@ function simAction(a: SimAction) {
   if (roomControlsLocked()) return;
   if (a === 'camera') { const order: ViewSettings['view'][] = ['fpv', 'chase', 'los']; applyView({ ...ctx.view, view: order[(order.indexOf(ctx.view.view) + 1) % 3] }); }
   if (a === 'telemetry') applyView({ ...ctx.view, telemetry: !ctx.view.telemetry });
-  if (a === 'drill' && !heatRules) { stopFreestyle('Flight changed'); toggleDrill(ctx); gameMenu.activeMode = ctx.drill.on ? 'drill' : gameMenu.activeMode === 'drill' ? 'free' : gameMenu.activeMode; } // the pause menu's Respawn keeps it
+  if (a === 'drill' && !heatRules && !ctx.flightSchool) {
+    stopFreestyle('Flight changed');
+    toggleDrill(ctx);
+    gameMenu.activeMode = ctx.drill.on ? 'drill' : gameMenu.activeMode === 'drill' ? 'free' : gameMenu.activeMode;
+    ctx.freestyleMode = gameMenu.activeMode === 'freestyle';
+  }
   if (a === 'battery') sendReset(true);
   if (a === 'spectrum') ctx.send({ type: 'spectrum', on: spectrum.toggle() });
   if (a === 'markPoint') markPoint(ctx);
@@ -352,14 +405,28 @@ function simAction(a: SimAction) {
 const parkedChannels = new Float32Array([1500, 1500, 1000, 1500, 1000, 1000, 1000, 1000, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500]);
 const stickPoller = WorkerBridge.pollSticks(sh, () => {
   const ch = input.poll();
-  return roomControlsLocked() || garage?.switching ? parkedChannels : apiHost.rc ?? ch;
+  return roomControlsLocked() || pendingFreestyle || garage?.switching ? parkedChannels : apiHost.rc ?? ch;
 }, () => (apiHost.rc ? null : input.active), { slow: () => input.suspended });
 input.onResume = stickPoller.wake;
+let dvr: Dvr | null = null, loadingDvr = false;
+function toggleDvr() {
+  if (dvr) { dvr.toggle(); return; }
+  if (loadingDvr) return;
+  loadingDvr = true;
+  void import('./app/dvr').then(({ initDvr }) => {
+    dvr = initDvr(ctx);
+    if (!ctx.menuOpen) dvr.toggle();
+  }, () => ctx.log('The video recorder could not load.')).finally(() => { loadingDvr = false; });
+}
 window.addEventListener('keydown', (e) => {
   if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
   if (ctx.menuOpen) return; // the menu handles its own keys
   if (e.repeat) return; // one action per press (held R spammed resets, C cycled cameras)
   if (e.code === 'Escape') gameMenu.toggle();
+  if (e.code === 'KeyV' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const target = e.target instanceof HTMLElement ? e.target : null;
+    if (!target?.isContentEditable && target?.tagName !== 'TEXTAREA' && target?.tagName !== 'SELECT') toggleDvr();
+  }
   if (e.code === 'KeyR' && !roomControlsLocked()) sendReset();
   if (e.code === 'KeyL' && !roomControlsLocked() && !Atomics.load(ctx.sh.ctrl, 5)) gameMenu.openInitials(); // post a new personal best (disarmed)
   const a = ({ KeyC: 'camera', KeyH: 'telemetry', KeyG: 'drill', KeyB: 'battery', KeyF: 'spectrum', [`Key${PRACTICE_KEYS.markPoint}`]: 'markPoint', [`Key${PRACTICE_KEYS.recallPoint}`]: 'recallPoint' } as Record<string, SimAction>)[e.code];
@@ -402,17 +469,31 @@ function joinRoom(code: string, room?: { name: string; public: boolean }, role?:
 
 function roomControlsLocked() {
   const { mp } = ctx;
-  return mp.spectating || (!!mp.myHeatRacer && mp.heatPhase() === 'countdown');
+  return mp.spectating || (!!mp.myHeatRacer && (mp.heatPhase() === 'countdown' || (heatRules !== null && !heatRules.prepared)));
+}
+
+function assertRoomControls() {
+  if (roomControlsLocked()) throw new Error('Flight controls are unavailable while spectating or while a heat is preparing to start.');
+}
+
+function assertFlightSetup() {
+  assertRoomControls();
+  if (heatRules) throw new Error('Finish the current heat before changing the flight setup.');
+  if (garage?.switching) throw new Error('Wait for the current garage build switch to finish.');
 }
 
 function syncRoomHeat() {
   const { mp } = ctx, heat = mp.heat, phase = mp.heatPhase();
   if (heat && mp.myHeatRacer && !mp.spectating && (phase === 'countdown' || phase === 'running') && hasMap(heat.map)) {
+    if (garage?.switching) return;
     const key = `${mp.room}:${heat.id}`;
-    if (heatRules?.key === key) return;
-    const previous = heatRules?.previous ?? { timeScale: ctx.sim.timeScale, wind: ctx.sim.wind };
-    heatRules = { key, map: heat.map, previous };
-    applySim(ctx.sim);
+    if (heatRules?.key !== key) {
+      const previous = heatRules?.previous ?? { timeScale: ctx.sim.timeScale, wind: ctx.sim.wind };
+      heatRules = { key, map: heat.map, previous, prepared: false };
+      applySim(ctx.sim);
+    }
+    if (heatRules.prepared || !ctx.mapReady) return;
+    heatRules.prepared = true;
     gameMenu.activeMode = 'race';
     startFlight('race');
   } else if (heatRules && (!mp.active || mp.spectating || phase === 'finished' || !heat)) {
@@ -457,18 +538,26 @@ function blackboxPanel(): HTMLElement {
 }
 /** New game / respawn from the menu: repaired quad, fresh battery, the chosen mode. */
 function startFlight(mode: GameMode, restart = false) {
+  ctx.freestyleMode = mode === 'freestyle';
   if (!restart) trials?.stop();
   if (mode !== 'race') selectRaceGhost(ctx, null);
   toggleDrill(ctx, mode === 'drill');
   resetLaps(ctx);
   sendReset(true);
   if (mode === 'freestyle') {
-    const launch = freestyleLaunch, mapId = ctx.sim.mapId;
-    void Promise.all([import('./app/freestyle'), preloadMap(mapId), bridge.sync()]).then(([{ FreestyleRun }]) => {
-      if (launch !== freestyleLaunch || ctx.map.id !== mapId) return;
-      ctx.freestyle ??= new FreestyleRun();
-      ctx.freestyle.start(ctx.map, ctx.sh);
-    }).catch((e) => ctx.log(`Freestyle could not load the map: ${e instanceof Error ? e.message : e}`));
+    const request: NonNullable<typeof pendingFreestyle> = {};
+    pendingFreestyle = request;
+    void Promise.all([import('./app/freestyle'), bridge.sync()]).then(([{ FreestyleRun }]) => {
+      if (pendingFreestyle !== request) return;
+      request.start = () => {
+        ctx.freestyle ??= new FreestyleRun();
+        ctx.freestyle.start(ctx.map, ctx.sh);
+      };
+    }).catch((e) => {
+      if (pendingFreestyle !== request) return;
+      pendingFreestyle = null;
+      ctx.log(`Freestyle could not start: ${e instanceof Error ? e.message : e}`);
+    });
   }
 }
 
@@ -484,6 +573,7 @@ async function startFlightLesson(lesson: FlightLesson) {
   stopFreestyle('Flight changed');
   trials?.stop();
   selectRaceGhost(ctx, null);
+  ctx.freestyleMode = false;
   gameMenu.activeMode = lesson.id === 'first-lap' ? 'race' : 'free';
   const session = trainingSession({ ctx, api: apiHost, fly: () => { toggleDrill(ctx, false); gameMenu.resume(); } });
   await session.startLesson(lesson, () => gameMenu.open('flightSchool'));
@@ -500,21 +590,23 @@ async function raceSetup(target: Pick<RaceLapSource, 'map' | 'course' | 'cls'>) 
   return { map, spec };
 }
 
-function launchRace(map: string, course: string, spec: DroneSpec) {
+async function launchRace(map: string, course: string, spec: DroneSpec, stillCurrent: () => boolean) {
   leaveRoomForSolo();
   if (spec !== ctx.spec) applySpec(structuredClone(spec));
   applySim({ ...ctx.sim, mapId: map, courseId: course, spawnId: '', timeScale: 1 });
+  await waitForSelectedMap();
+  if (!stillCurrent()) return false;
   selectRaceGhost(ctx, null);
   gameMenu.activeMode = 'race';
   startFlight('race');
+  return true;
 }
 
 async function raceLap(bytes: Uint8Array, source: RaceLapSource, stillCurrent: () => boolean) {
   const { prepareRaceGhost } = await import('./app/raceGhost');
   const { map, spec } = await raceSetup(source);
   const ghost = await prepareRaceGhost(bytes, source, map, spec);
-  if (!stillCurrent()) return false;
-  launchRace(source.map, source.course, spec);
+  if (!stillCurrent() || !await launchRace(source.map, source.course, spec, stillCurrent)) return false;
   selectRaceGhost(ctx, ghost);
   return true;
 }
@@ -522,8 +614,7 @@ async function raceLap(bytes: Uint8Array, source: RaceLapSource, stillCurrent: (
 const loadTrials = () => import('./app/weekly').then(({ WeeklyTrials }) => (trials ??= new WeeklyTrials()));
 async function startWeekly(event: WeeklyEvent, stillCurrent: () => boolean) {
   const [{ spec }, weekly] = await Promise.all([raceSetup(event), loadTrials()]);
-  if (!stillCurrent()) return;
-  launchRace(event.map, event.course, spec);
+  if (!stillCurrent() || !await launchRace(event.map, event.course, spec, stillCurrent)) return;
   weekly.start(event);
   gameMenu.resume();
 }
@@ -543,7 +634,8 @@ async function activateGarageBuild(spec: DroneSpec, tune: string | null) {
 }
 
 async function captureGarageTune() {
-  const { captureTune } = await import('./bf/tunes');
+  const [{ captureTune }, { apVehicle }] = await Promise.all([import('./bf/tunes'), import('./ap/apConfig')]);
+  if (apVehicle(ctx.spec)) throw new Error('Switch to a Betaflight build to copy its tune.');
   if (Atomics.load(sh.ctrl, 5)) throw new Error('Disarm the aircraft before capturing its tune.');
   return captureTune(bridge);
 }
@@ -636,6 +728,8 @@ const gameMenu = new GameMenu({
     { id: 'research', label: 'Research', icon: 'activity', render: researchLazy.render },
   ],
   startFlight, joinRoom, startFlightLesson, startWeekly, loadTrials,
+  mapForReadyCheck: () => ctx.mapReady ? ctx.map.id : '',
+  switchingBuild: () => !!garage?.switching,
   freestyleResult: () => ctx.freestyle?.result ?? null,
   // menu buttons must not arm / switch modes / respawn; the editor keeps the sim paused when the menu closes into it
   onOpenChange: (open) => holdSim(open || !!ctx.editor),
@@ -655,6 +749,7 @@ appEl.append(gameMenu.root);
 const userMaps = installUserMaps({ ctx, applySim: (s) => applySim(s), applyRoomMap, selected: (id) => gameMenu.pickMap(id) });
 
 // ---------------------------------------------------------------------------------------------
+if (startupMap) onWorkerMap(startupMap);
 ctx.mp.listen(syncRoomHeat);
 startFrameLoop(ctx, {
   backdrop: () => gameMenu.backdrop,
@@ -662,6 +757,7 @@ startFrameLoop(ctx, {
   openRoomMenu: () => gameMenu.toggle(),
   afterFrame: () => {
     if (ctx.mp.heat || heatRules) syncRoomHeat();
+    if (ctx.mapReady && pendingFreestyle?.start) { pendingFreestyle.start(); pendingFreestyle = null; }
     const freestyle = ctx.freestyle;
     if (!ctx.menuOpen && freestyle?.active) {
       freestyle.pump(sh);
@@ -671,7 +767,6 @@ startFrameLoop(ctx, {
     shots.afterFrame();
   },
 });
-initDvr(ctx); // V records the goggle feed (picture + sound) to a .webm
 
 // invite links: ?room=CODE joins that room on load
 {

@@ -39,6 +39,8 @@
 .um .um-tabs .gm-tab[aria-pressed="true"], .um .um-filters [aria-pressed="true"] { color: var(--gm-fg); background: var(--gm-card-hi); border-color: var(--gm-secondary); }
 .um .um-filters, .um .um-badges { display: flex; flex-wrap: wrap; gap: 6px; }
 .um .gm-btn[hidden] { display: none; }
+.um .gm-btn[aria-disabled="true"] { opacity: 0.65; cursor: progress; }
+.um .um-detail > .gm-btn { margin-bottom: 12px; }
 .um .um-list { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); margin: 0 0 14px; }
 .um .um-card { display: flex; flex-direction: column; gap: 6px; padding: 12px; border-radius: var(--gm-radius-sm); border: 1px solid var(--gm-border-soft); background: var(--gm-card-hi); }
 .um .um-card-top { display: flex; gap: 8px; justify-content: space-between; align-items: flex-start; }

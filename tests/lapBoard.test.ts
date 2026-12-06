@@ -124,6 +124,28 @@ describe('lap validity', () => {
     expect(ctx.race.nextGate).toBe(1);
   });
 
+  test('a school lap updates the HUD without entering competitive results', () => {
+    const { ctx, lb, sent, laps, pass } = rig();
+    ctx.flightSchool = true;
+    pass(0, 10); pass(1, 14); pass(2, 18);
+    expect(pass(0, 22)).toBeUndefined();
+    expect(ctx.race).toMatchObject({ lapCount: 1, lastLap: 12, nextGate: 1 });
+    expect(sent).toEqual([]);
+    expect(laps).toEqual([]);
+    expect(lb.pending).toBeNull();
+    expect(lb.pbs).toEqual({});
+  });
+
+  test('a late or repeated gate message does not rewind a lap or its splits', () => {
+    const { ctx, pass } = rig();
+    pass(0, 10); pass(1, 14);
+    pass(0, 9); pass(2, 14); pass(2, NaN);
+    expect(ctx.race.nextGate).toBe(2);
+    expect(ctx.race.splits).toEqual([4]);
+    pass(2, 17);
+    expect(pass(0, 21)?.splitsMs).toEqual([4000, 7000, 11_000]);
+  });
+
   test('slow motion, pauses and a changed drone don’t count', () => {
     expect(lapInvalid({ timeScale: 0.5, simLap: 20, wallLap: 40, clsAtStart: 'a', cls: 'a' })).toMatch(/Slow motion/);
     expect(lapInvalid({ timeScale: 1, simLap: 20, wallLap: 26, clsAtStart: 'a', cls: 'a' })).toMatch(/paused/);
@@ -190,6 +212,11 @@ describe('racing a replay', () => {
     expect(activeRaceGhost(ctx)).toBe(ghost);
     pass(1, 47.5);
     expect(ctx.race.ghostSplit).toMatchObject({ index: 1, deltaMs: -500 });
+    ctx.race.lapStart = -1; // a practice-point recall cancels this lap without respawning
+    expect(activeRaceGhost(ctx)).toBeNull();
+    expect(ctx.race.ghostSplit).toBeNull();
+    pass(0, 50);
+    expect(activeRaceGhost(ctx)).toBe(ghost);
     ctx.spec = whoop;
     expect(activeRaceGhost(ctx)).toBeNull();
     resetLaps(ctx);
@@ -226,7 +253,7 @@ describe('racing a replay', () => {
 
 describe('personal bests and posting', () => {
   afterEach(() => { vi.unstubAllGlobals(); });
-  const lap = (lapMs: number, extra: object = {}) => ({ map: 'field', course: '', cls: 'freestyle5', summary: '5" Freestyle 6S', lapMs, splitsMs: [lapMs / 2, lapMs], invalid: null, replay: Promise.resolve(Uint8Array.of(7, 7, lapMs % 256)), ...extra });
+  const lap = (lapMs: number, extra: object = {}) => ({ map: 'field', course: '', cls: 'freestyle5', summary: '5" Freestyle 6S', lapMs, splitsMs: [lapMs / 2, lapMs], date: Date.now(), invalid: null, replay: Promise.resolve(Uint8Array.of(7, 7, lapMs % 256)), ...extra });
 
   test('only a faster lap is a new best; it waits for the pilot (nothing opens by itself)', () => {
     const kv = memKv(), lb = new LapBoard(kv);
@@ -261,6 +288,21 @@ describe('personal bests and posting', () => {
     finish(bytes);
     expect(await pending).toEqual(bytes);
     expect(await lb.localReplay('local-abc', '', 'freestyle5')).toEqual(bytes);
+  });
+
+  test('keeps the best available for racing and posting when replay storage fails', async () => {
+    const lb = new LapBoard(memKv(), { unavailable: 'blocked', get: async () => undefined, set: async () => false });
+    lb.onLap(lap(30_000), 0);
+    const offered = lb.offer('field', '', 'freestyle5')!;
+    vi.stubGlobal('location', { hostname: 'example.com' });
+    const fetcher = vi.fn(async (_url: string, _init: RequestInit) => new Response(JSON.stringify({ ok: true, stored: true, id: 42, entries: [] })));
+    vi.stubGlobal('fetch', fetcher);
+    expect(await lb.submit(offered, 'ACE')).toMatchObject({ ok: true, stored: true });
+    const bytes = Uint8Array.of(7, 7, 30_000 % 256);
+    expect(unpackLap(fetcher.mock.calls[0][1].body as Uint8Array)?.replay).toEqual(bytes);
+    expect(await lb.localReplay('field', '', 'freestyle5')).toEqual(bytes);
+    lb.onLap(lap(29_000, { replay: Promise.resolve(null) }));
+    expect(await lb.localReplay('field', '', 'freestyle5')).toBeNull();
   });
 
   test('posting sends a lap the server accepts and remembers the entry', async () => {

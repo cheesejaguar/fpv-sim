@@ -47,7 +47,7 @@ export class LapRecorder {
   private first = 0;
   private next = -1;
   private rec = new Float64Array(REC);
-  /** OSD: the grid as of `osdBase.ms` (full), then changes since */
+  /** OSD: the grid as of `osdBase.t` (full), then changes since */
   private osdBase = { t: -Infinity, cols: 30, rows: 16, ch: new Uint8Array(OSD_CELLS).fill(0x20), attr: new Uint8Array(OSD_CELLS) };
   private osdFrames: { t: number; cols: number; rows: number; idx: Uint16Array; ch: Uint8Array; attr: Uint8Array }[] = [];
   private osdSeen = { seq: -1, ch: new Uint8Array(OSD_CELLS).fill(0x20), attr: new Uint8Array(OSD_CELLS), cols: 30, rows: 16 };
@@ -73,9 +73,14 @@ export class LapRecorder {
       const span = (RING_N - 8) * RING_DT;
       // first call, a stall longer than the ring holds, or a restarted clock: start over from what the ring has
       if (this.next < 0 || head * RATE - this.next > span * RATE || this.next / RATE > head + 1) {
-        this.next = this.first = Math.ceil((head - span) * RATE);
+        const records = Atomics.load(sh.ctrl, 1);
+        const oldest = sh.ring[(Math.max(0, records - RING_N) % RING_N) * REC + R.t];
+        this.next = this.first = Math.ceil(Math.max(head - span, oldest) * RATE);
+        const { cols, rows, ch, attr } = this.osdSeen;
+        this.osdBase = { t: this.first / RATE, cols, rows, ch: ch.slice(), attr: attr.slice() };
         this.osdFrames = [];
         for (const p of this.pending.splice(0)) p.done(null); // their samples are gone
+        for (const p of this.finishing.splice(0)) p.done(null);
       }
       for (; this.next / RATE <= head; this.next++) {
         if (!sampleRing(sh, this.next / RATE, this.rec)) break;
@@ -90,7 +95,12 @@ export class LapRecorder {
       const p = this.pending[i];
       if (!(this.next / RATE > p.end + POST_S || now - p.wall > POST_WAIT_MS)) continue;
       this.pending.splice(i, 1); this.finishing.push(p);
-      whenIdle(() => { const k = this.finishing.indexOf(p); if (k >= 0) this.finishing.splice(k, 1); void this.finish(p); });
+      whenIdle(() => {
+        const k = this.finishing.indexOf(p);
+        if (k < 0) return;
+        this.finishing.splice(k, 1);
+        void this.finish(p);
+      });
     }
     // forget what no lap needs any more
     let keep = this.next / RATE - PRE_S - 0.5; // (a gate message arrives a little after the pass)
@@ -188,7 +198,7 @@ export class LapRecorder {
   }
 }
 
-/** Encode a lap; a long one that comes out over MAX_REPLAY_BYTES is thinned to half the rate (then a quarter …). */
+/** Fit the relay budget by dropping the OSD first, then thinning the samples if needed. */
 export async function encodeLap(lap: LapDone, columns: Record<string, Float64Array>, t0: number, osd: OsdFrame[], rate = RATE): Promise<Uint8Array> {
   continuousQuats(columns.qw, columns.qx, columns.qy, columns.qz);
   for (let step = 1; ; step *= 2) {
@@ -197,7 +207,11 @@ export async function encodeLap(lap: LapDone, columns: Record<string, Float64Arr
     const n = cols.px.length;
     const header: ReplayHeader = { ...lap.meta, v: REPLAY_VERSION, gates: lap.gates, rate: rate / step, n, t0, cols: [...COLUMNS] };
     // the OSD is the first thing to go when it doesn't fit
-    const bytes = await encodeReplay({ header, columns: cols, osd: step === 1 ? osd : [] });
+    if (step === 1 && osd.length) {
+      const bytes = await encodeReplay({ header, columns: cols, osd });
+      if (bytes.length <= MAX_REPLAY_BYTES) return bytes;
+    }
+    const bytes = await encodeReplay({ header, columns: cols, osd: [] });
     if (bytes.length <= MAX_REPLAY_BYTES || rate / step <= 25) return bytes;
   }
 }

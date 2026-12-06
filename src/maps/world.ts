@@ -46,7 +46,7 @@ export const MAX_MAP_LIGHTS = 8;
  * instead of `gates` when selected (withCourse). Gate ids are unique across the whole map, so the
  * renderer draws every course's gates and lights up the selected course's next gate.
  */
-export interface CourseDef { id: string; name: string; gates: GateDef[]; spawn?: MapDef['spawn'] }
+export interface CourseDef { id: string; name: string; gates: GateDef[]; spawn?: MapDef['spawn']; pilot?: V3 }
 
 export interface MapDef {
   id: string; name: string;
@@ -117,7 +117,7 @@ export interface MeshInstance { url: string; pos: V3; yaw: number; scale: number
 /** The map flying course `courseId` (its gates and start), or the map itself for the default course / an unknown id. */
 export function withCourse(m: MapDef, courseId?: string): MapDef {
   const c = courseId ? m.courses?.find((x) => x.id === courseId) : undefined;
-  return c ? { ...m, gates: c.gates, spawn: c.spawn ?? m.spawn } : m;
+  return c ? { ...m, gates: c.gates, spawn: c.spawn ?? m.spawn, ...(c.pilot && { pilot: c.pilot }) } : m;
 }
 
 /** The map starting from spawn variant `spawnId` (its pose and pilot position), or the map itself for '' / an unknown id. */

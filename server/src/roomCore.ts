@@ -7,7 +7,7 @@ import type { HeatRacer, HeatState, RoomRole } from '../../src/net/protocol';
 
 export const MAX_PLAYERS = 8;          // pilots who said hello
 export const MAX_SPECTATORS = 4;
-export const MAX_SOCKETS = MAX_PLAYERS + MAX_SPECTATORS; // also includes sockets that have not said hello yet
+export const MAX_SOCKETS = MAX_PLAYERS + MAX_SPECTATORS;
 export const MAX_MSG_BYTES = 1024;
 export const RATE_LIMIT_PER_S = 40;    // client sends 30 Hz state + occasional control messages
 export const NAME_MAX = 20;
@@ -32,7 +32,7 @@ export interface RoomMeta { name: string; public: boolean; host: string; owner?:
 export interface SockState { at: number; ip?: string; info?: PlayerInfo; nextId?: number; resume?: string }
 
 /** What one message changed, so the Durable Object persists / reports only real changes. */
-export interface MsgResult { joined: PlayerInfo | null; left: PlayerInfo | null; mapChanged: string | null; metaChanged: boolean; roleChanged?: boolean }
+export interface MsgResult { joined: PlayerInfo | null; left: PlayerInfo | null; mapChanged: string | null; metaChanged: boolean; roleChanged?: boolean; dropped?: boolean }
 
 /** Minimal socket surface the core needs (a Cloudflare WebSocket satisfies it). */
 export interface Sock { send(data: string): void; close(code?: number, reason?: string): void }
@@ -96,7 +96,9 @@ export class RoomCore {
   /** A socket connected. The role (and its capacity check) is known after hello. */
   open(sock: Sock, at = this.now(), ip = ''): boolean {
     // half-open connections that never say hello are swept after HELLO_TIMEOUT_MS: "try again later"
-    if (this.conns.size >= MAX_SOCKETS) { this.bye(sock, 1013, 'room busy'); return false; }
+    // Leave one handshake slot for a racer replacing a connection the relay still sees as open.
+    const canReplace = this.heatActive && this.heat!.racers.some((r) => r.resume && !r.dnf && r.finishMs === null);
+    if (this.conns.size >= MAX_SOCKETS + Number(canReplace)) { this.bye(sock, 1013, 'room busy'); return false; }
     this.conns.set(sock, { sock, info: null, tokens: RATE_LIMIT_PER_S, lastRefill: this.now(), at, ip: OWNER_RE.test(ip) ? ip : '' });
     return true;
   }
@@ -129,7 +131,7 @@ export class RoomCore {
       const racer = this.heat?.racers.find((p) => p.id === c.info!.id);
       if (racer && this.heatActive && racer.disconnectedAt === null) {
         racer.disconnectedAt = this.now();
-        if (forfeit && racer.finishMs === null) {
+        if ((forfeit || !racer.resume) && racer.finishMs === null) {
           racer.dnf = true;
           this.finishHeat(racer.disconnectedAt);
         }
@@ -174,10 +176,37 @@ export class RoomCore {
     this.heat = null; this.lastHeatId = -1; this.heatRevisionV++;
   }
 
-  savedHeat(): SavedHeat { return { heat: this.heat, lastId: this.lastHeatId, nextId: this.nextIdV }; }
+  savedHeat(): SavedHeat {
+    const heat = this.heat ? { ...this.heat, racers: this.heat.racers.map((r) => ({ ...r })) } : null;
+    return { heat, lastId: this.lastHeatId, nextId: this.nextIdV };
+  }
   restoreHeat(saved: SavedHeat) {
     this.heat = saved.heat; this.lastHeatId = saved.lastId;
     this.nextIdV = Math.max(this.nextIdV, saved.nextId);
+    const h = this.heat;
+    if (!h || h.phase === 'finished') return;
+    const pilots = new Set(this.players().map((p) => p.id));
+    const now = this.now();
+    let changed = false;
+    if (h.phase === 'ready') {
+      const previous = new Set(h.racers.map((r) => r.id));
+      this.refreshReady(now);
+      changed = h.phase !== 'ready' || h.racers.length !== previous.size || h.racers.some((r) => !previous.has(r.id));
+    } else {
+      for (const r of h.racers) {
+        if (r.dnf || r.finishMs !== null) continue;
+        if (pilots.has(r.id) && r.disconnectedAt !== null) {
+          r.disconnectedAt = null;
+          changed = true;
+        } else if (!pilots.has(r.id) && r.disconnectedAt === null) {
+          r.disconnectedAt = now;
+          if (!r.resume) r.dnf = true;
+          changed = true;
+        }
+      }
+      if (changed) this.finishHeat(now);
+    }
+    if (changed) this.updateHeat();
   }
 
   heatDeadline(): number | null {
@@ -197,7 +226,7 @@ export class RoomCore {
     const c = this.conns.get(sock);
     if (!c) return res;
     // checked before anything is parsed or stored; never answered, the connection just ends
-    if (raw.length > MAX_MSG_BYTES) { res.left = this.drop(sock, 1009, 'message too big'); return res; }
+    if (raw.length > MAX_MSG_BYTES) { res.left = this.drop(sock, 1009, 'message too big'); res.dropped = true; return res; }
     // token bucket rate limit
     const t = this.now();
     c.tokens = Math.min(RATE_LIMIT_PER_S, c.tokens + ((t - c.lastRefill) / 1000) * RATE_LIMIT_PER_S);
@@ -213,15 +242,19 @@ export class RoomCore {
       if (c.info) return res; // a repeated hello changes nothing (and costs nothing)
       const v = Number.isInteger(m.v) && m.v > 0 && m.v < 1000 ? m.v : 1;
       const resume: string | undefined = v >= HEAT_PROTOCOL && validResume(m.resume) ? m.resume : undefined;
-      const racer = this.heatActive && resume ? this.heat?.racers.find((r) => r.resume === resume && !r.dnf) : undefined;
+      const racer = this.heatActive && resume ? this.heat?.racers.find((r) => r.resume === resume && !r.dnf && r.finishMs === null) : undefined;
       const spectator = v >= HEAT_PROTOCOL && (m.role === 'spectator' || (this.heatActive && !racer));
       if (spectator ? this.spectators() >= MAX_SPECTATORS : !racer && this.pilotsAndReservations() >= MAX_PLAYERS) {
         this.drop(sock, spectator ? 4002 : 4001, spectator ? 'spectator slots full' : 'room full', true);
+        res.dropped = true;
         return res;
       }
       if (!spectator && racer) {
         const prior = [...this.conns.values()].find((other) => other.info?.id === racer.id);
-        if (prior) this.drop(prior.sock, 1000, 'reconnected');
+        if (prior) {
+          this.conns.delete(prior.sock);
+          this.bye(prior.sock, 4003, 'connection resumed elsewhere');
+        }
       }
       const info: PlayerInfo = {
         id: !spectator && racer ? racer.id : this.nextIdV++,
@@ -238,8 +271,10 @@ export class RoomCore {
         res.metaChanged = true;
       }
       c.info = info; res.joined = info;
-      if (resume && ![...this.conns.values()].some((other) => other.resume === resume)) c.resume = resume;
-      if (!spectator && racer) racer.disconnectedAt = null;
+      if (racer && !spectator) {
+        c.resume = resume;
+        racer.disconnectedAt = null;
+      } else if (!racer && resume && ![...this.conns.values()].some((other) => other.resume === resume)) c.resume = resume;
       this.send(sock, { t: 'welcome', id: info.id, v: PROTOCOL, map: this.map,
         players: (v >= HEAT_PROTOCOL ? this.roster() : this.players()).filter((p) => p.id !== info.id),
         ...(spectator ? { role: 'spectator' } : {}) });
@@ -316,7 +351,7 @@ export class RoomCore {
 
   private pilotsAndReservations() {
     const reserved = this.heatActive ? this.heat!.racers.filter((r) =>
-      r.disconnectedAt !== null && !r.dnf && r.resume !== undefined).length : 0;
+      r.disconnectedAt !== null && !r.dnf && r.finishMs === null && r.resume !== undefined).length : 0;
     return this.players().length + reserved;
   }
 

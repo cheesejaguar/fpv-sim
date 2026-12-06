@@ -11,7 +11,7 @@ import { IdbKv, KvStore, MemoryKv } from '../worker/kv';
 import { KEYS, KV, load, PbRecord, PbTable, save, validClientId, validEntryIds, validInitials, validPbs } from './persist';
 
 /** A completed lap (all gates in order). invalid: why it doesn't count, or null. replay: its recording, once encoded. */
-export interface LapResult { map: string; course: string; cls: string; summary: string; lapMs: number; splitsMs: number[]; invalid: string | null; replay?: Promise<Uint8Array | null> }
+export interface LapResult { map: string; course: string; cls: string; summary: string; lapMs: number; splitsMs: number[]; date: number; invalid: string | null; replay?: Promise<Uint8Array | null> }
 /** A personal best waiting for the pilot's initials. prevMs: the best it beat (null: the first). replay: its recording (else the stored one). */
 export interface PendingPb { key: string; map: string; course: string; cls: string; summary: string; lapMs: number; splitsMs: number[]; prevMs: number | null; replay?: Promise<Uint8Array | null> }
 /** A personal best's replay as stored in IndexedDB (database fpv-sim-replays), by board key. */
@@ -75,6 +75,8 @@ export class LapBoard {
   /** personal-best replays by board key (IndexedDB; in memory where there is none) */
   private replays: KvStore;
   private saving = new Map<string, { lapMs: number; replay: Promise<Uint8Array | null> }>();
+  /** Replays whose persistent write failed remain available for this page session. */
+  private unsaved = new Map<string, StoredReplay>();
 
   constructor(private kv?: KV | null, replays?: KvStore) {
     this.replays = replays ?? (typeof indexedDB !== 'undefined' ? new IdbKv(indexedDB, (why) => console.warn(`personal-best replays are not kept: ${why}`), 3000, 'fpv-sim-replays') : new MemoryKv());
@@ -91,7 +93,7 @@ export class LapBoard {
   isMine(id: number): boolean { return this.own.has(id); }
 
   /** A lap was completed. Returns 'pb' (a new personal best), 'invalid' (faster, but it doesn't count) or null. */
-  onLap(l: LapResult, now = performance.now(), date = Date.now()): 'pb' | 'invalid' | null {
+  onLap(l: LapResult, now = performance.now()): 'pb' | 'invalid' | null {
     const key = pbKey(l.map, l.course, l.cls), prev = this.pbs[key];
     const lapMs = Math.round(l.lapMs);
     if (prev && prev.lapMs <= lapMs) return null;
@@ -100,13 +102,15 @@ export class LapBoard {
       return 'invalid';
     }
     const { splitsMs } = roundLap(l.lapMs, l.splitsMs); // (the last split rounded the same way as the lap)
-    this.pbs[key] = { lapMs, splitsMs, at: date, summary: l.summary };
+    const pb = this.pbs[key] = { lapMs, splitsMs, at: l.date, summary: l.summary };
     save(KEYS.pbs, this.pbs, this.kv);
+    this.unsaved.delete(key);
     // The best can be selected from the menu while its replay is still encoding or being saved.
     if (l.replay) {
       const replay = l.replay.then(async (bytes) => {
-        if (!bytes || this.pbs[key]?.lapMs !== lapMs) return null;
-        await this.replays.set(key, { lapMs, at: date, bytes } satisfies StoredReplay).catch(() => {});
+        if (!bytes || this.pbs[key] !== pb) return null;
+        const stored = { lapMs, at: l.date, bytes };
+        if (!(await this.replays.set(key, stored).catch(() => false)) && this.pbs[key] === pb) this.unsaved.set(key, stored);
         return bytes;
       }, () => null);
       const saving = { lapMs, replay };
@@ -126,7 +130,9 @@ export class LapBoard {
   offer(map: string, course: string, cls: string): PendingPb | null {
     const key = pbKey(map, course, cls), pb = this.pbs[key];
     if (!pb || !onBoard(map, course) || pb.splitsMs.length === 0) return null;
-    this.pending = { key, map, course, cls, summary: pb.summary, lapMs: pb.lapMs, splitsMs: pb.splitsMs.slice(), prevMs: null };
+    const saving = this.saving.get(key);
+    this.pending = { key, map, course, cls, summary: pb.summary, lapMs: pb.lapMs, splitsMs: pb.splitsMs.slice(), prevMs: null,
+      replay: saving?.lapMs === pb.lapMs ? saving.replay : undefined };
     return this.pending;
   }
 
@@ -142,7 +148,7 @@ export class LapBoard {
   }
 
   private async storedReplay(key: string, lapMs: number): Promise<Uint8Array | null> {
-    const r = (await this.replays.get(key).catch(() => undefined)) as Partial<StoredReplay> | undefined;
+    const r = this.unsaved.get(key) ?? (await this.replays.get(key).catch(() => undefined)) as Partial<StoredReplay> | undefined;
     return r && r.lapMs === lapMs && r.bytes instanceof Uint8Array ? r.bytes : null;
   }
 

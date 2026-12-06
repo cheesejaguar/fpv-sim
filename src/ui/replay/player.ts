@@ -117,7 +117,7 @@ export async function openPlayer(ctx: AppCtx, bytes: Uint8Array, label: ReplayLa
     const n = splitName(i + 1, h.gates.length - 1);
     const split = comparison?.splits[i];
     return el('li', { class: `rp-split${loss?.index === i + 1 ? ' largest-loss' : ''}` },
-      el('span', {}, n), el('span', { class: 'lb-time' }, lapClock(g.t)),
+      el('span', {}, n), el('span', { class: 'lb-time' }, split ? formatLap(h.splitsMs[i]) : lapClock(g.t)),
       split ? el('span', { class: `rp-split-delta${split.deltaMs > 0 ? ' behind' : split.deltaMs < 0 ? ' ahead' : ''}`, title: `Sector ${splitDelta(split.sectorMs)}` }, splitDelta(split.deltaMs)) : null);
   });
   const splitsCard = el('aside', { class: `gm-card rp-card rp-splits${comparison ? ' rp-compared' : ''}`, 'aria-label': 'Splits' },

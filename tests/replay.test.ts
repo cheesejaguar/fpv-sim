@@ -6,7 +6,7 @@ import { parseSubmission, Submission, TRACKS } from '../server/src/leaderboardCo
 import { passFraction, checkReplay } from '../server/src/replayCheck';
 import { COLUMNS, decodeReplay, encodeColumn, encodeReplay, MAX_REPLAY_BYTES, openReplay, OsdFrame, readColumns, REPLAY_VERSION, ReplayHeader } from '../server/src/replayFormat';
 import { TRACK_GATES } from '../server/src/trackGates';
-import { LapRecorder, RATE } from '../src/app/replayRecorder';
+import { encodeLap, LapRecorder, RATE } from '../src/app/replayRecorder';
 import { OsdPlayback, ReplayClock, ReplayTrack, SPEEDS } from '../src/app/replayTrack';
 import { gatePassed } from '../src/maps/gates';
 import { createShared, R, REC, RING_N } from '../src/worker/shared';
@@ -118,6 +118,9 @@ describe('the relay’s replay check', () => {
     expect(await err(l.replay, { ...sub, lapMs: sub.lapMs - 500, splitsMs: [...sub.splitsMs.slice(0, -1), sub.lapMs - 500] })).toMatch(/differ from the posted lap/);
     expect(await err(l.replay, { ...sub, cls: 'race5' })).toMatch(/another track or drone class/);
     expect(await err(l.replay, { ...sub, map: 'quarry-loop' })).toMatch(/another track/);
+    const recorded = await decodeReplay(l.replay);
+    const invalid = await encodeReplay({ ...recorded, header: { ...recorded.header, invalid: 'The simulation was paused.' } });
+    expect(await err(invalid)).toMatch(/marked as an invalid lap/);
     // a header that claims other split times than the path flies
     const late = await syntheticLap('field', 'freestyle5', { splitShift: 0.2 });
     expect(await err(late.replay, subOf(late))).toMatch(/doesn’t pass through gate 2/);
@@ -155,6 +158,28 @@ describe('recording', () => {
       },
     };
   }
+
+  test('pre-roll at startup begins with actual ring samples', () => {
+    const w = ringWriter(() => {});
+    const rec = new LapRecorder();
+    w.until(0.25);
+    rec.pump(w.sh, null);
+    expect(rec.held).toBe(26);
+  });
+
+  test('large OSD recordings keep full-rate flight samples when those samples fit', async () => {
+    const columns = flight(10);
+    const meta = header(columns.px.length);
+    const idx = Uint16Array.from({ length: 2048 }, (_, i) => i);
+    let seed = 7;
+    const byte = () => (seed = (seed * 16807) % 2147483647) & 255;
+    const osd = Array.from({ length: 90 }, (_, i) => ({
+      ms: i * 100, cols: 64, rows: 32, idx, ch: Uint8Array.from(idx, byte), attr: Uint8Array.from(idx, byte),
+    }));
+    const bytes = await encodeLap({ start: 1, gates: [], meta }, columns, -1, osd);
+    expect(bytes.length).toBeLessThanOrEqual(MAX_REPLAY_BYTES);
+    expect((await openReplay(bytes)).header).toMatchObject({ rate: RATE, n: meta.n, osd: false });
+  });
 
   test('a lap from gate 0 to gate 0, with a second before and after, sampled at 100 Hz', async () => {
     const w = ringWriter((t, r, o) => { r[o + R.px] = t * 10; r[o + R.pz] = 2; r[o + R.rpm0] = 1000 * t; r[o + R.rc2] = 1200; r[o + R.armed] = 1; r[o + R.vbus] = 16; });

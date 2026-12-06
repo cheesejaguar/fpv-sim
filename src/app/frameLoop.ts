@@ -14,7 +14,7 @@ import { RaceGhostRenderer } from '../render/raceGhost';
 import type { RoomFlightOverlay } from '../ui/menu/roomActivity';
 import { newestTime, R, REC, sampleRing } from '../worker/shared';
 import type { AppCtx } from './context';
-import { dvrState } from './dvr';
+import { dvrState } from './dvrState';
 import { PRE_S } from './replayRecorder';
 
 export interface FrameLoopDeps {
@@ -230,7 +230,8 @@ export function startFrameLoop(ctx: AppCtx, deps: FrameLoopDeps) {
     // a replay opened / closed, or playback jumped: the camera's frames start over
     if (!!rp !== wasReplay || (rp && rp.seq !== lastSeq)) { wasReplay = !!rp; lastSeq = rp?.seq ?? -1; lastCap = -Infinity; presentDue = true; }
     // multiplayer: publish our newest pose, place the other pilots before anything is rendered
-    if (mp.connected && mp.poseDue(now) && sampleRing(sh, newestTime(sh), mpRec)) {
+    if (mp.connected && mp.map === ctx.sim.mapId && ctx.mapReady && Atomics.load(sh.ctrl, 1) > ctx.mapRingHead &&
+      mp.poseDue(now) && sampleRing(sh, newestTime(sh), mpRec)) {
       const rr = mpRec;
       mp.sendPose(now, [rr[R.px], rr[R.py], rr[R.pz]], [rr[R.qw], rr[R.qx], rr[R.qy], rr[R.qz]],
         [rr[R.rpm0], rr[R.rpm1], rr[R.rpm2], rr[R.rpm3]], rr[R.armed] > 0.5, ctx.menuOpen); // paused: sent at a trickle, shown parked
@@ -257,7 +258,7 @@ export function startFrameLoop(ctx: AppCtx, deps: FrameLoopDeps) {
     // a replay in slow motion still gets a new picture every camera frame of wall time; paused, one at the playhead
     const per = rp ? (rp.playing ? period * Math.min(1, rp.speed) : 0) : period;
     const tCap = per > 0 ? Math.floor((head - lat) / per) * per : head;
-    sceneB.setGateHighlight(rp ? rp.nextGate : ctx.race.nextGate, view.highlightGate && !spectating && (!!rp || !ctx.freestyle?.active), now / 1000);
+    sceneB.setGateHighlight(rp ? rp.nextGate : ctx.race.nextGate, view.highlightGate && !spectating && (!!rp || !ctx.freestyleMode), now / 1000);
     const mode = rp ? rp.cam : spectating ? (remotePose ? 'spectating' : 'title') : backdrop ? 'title' : view.view;
     raceGhost.update(ctx, rp || backdrop || spectating ? null : mode === 'fpv' ? tCap : head);
     if (mode !== 'fpv') sceneB.hemi.intensity = sceneB.hemiBase; // spectators: true lighting

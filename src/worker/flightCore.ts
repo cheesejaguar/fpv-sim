@@ -315,10 +315,10 @@ export class FlightCore {
    * keepBattery: carry the pack's state over; keepState: also carry the flight (pose, motors, damage)
    * over instead of respawning (a physics-rate change mid-flight).
    */
-  buildQuad(keepBattery = false, keepState = false) {
+  buildQuad(keepBattery = false, keepState = false, build = buildDrone(this.spec)) {
     const { spec, settings } = this;
     this.point = null; // (another quad, or the same at another physics rate)
-    this.build = buildDrone(spec);
+    this.build = build;
     const prev = this.quad as QuadSim | undefined;
     const quad = new QuadSim(this.build.params, settings.physicsHz, spec.batterySoc, settings.ambientC, this.seed === undefined ? undefined : this.sub(0x9a1d));
     this.quad = quad;
@@ -678,19 +678,30 @@ export class FlightCore {
    */
   startArduPilot(): ArduPilotLink | null {
     this.stopArduPilot();
-    const v = this.apVehicle, o = this.apOpts;
+    const ap = this.prepareArduPilot(this.build);
+    if (ap) this.installArduPilot(ap);
+    return ap;
+  }
+
+  /** Start a candidate without disturbing the current controller or its ground-station state. */
+  prepareArduPilot(build: DroneBuild): ArduPilotLink | null {
+    const v = apVehicle(build.spec), o = this.apOpts;
     if (!v) return null;
     const url = o?.moduleUrl(v);
     if (!o || !url) { this.log(`ArduPilot is not available here (no firmware build: bash firmware/apwasm/build.sh)`); return null; }
     const headingDeg = 90 - (this.map.spawn.yaw * 180) / Math.PI;
-    const launch = apLaunch(this.build, { ...this.gps.origin }, headingDeg);
-    this.ap = new ArduPilotLink(v, { moduleUrl: url, files: launch.files, args: launch.args, cwd: launch.cwd }, o.spawn, (t) => this.log(t));
+    const launch = apLaunch(build, { ...this.gps.origin }, headingDeg);
+    this.log(`Ardu${v === 'plane' ? 'Plane' : 'Copter'} 4.7.2 starting (WebAssembly)`);
+    return new ArduPilotLink(v, { moduleUrl: url, files: launch.files, args: launch.args, cwd: launch.cwd }, o.spawn, (t) => this.log(t));
+  }
+
+  installArduPilot(ap: ArduPilotLink) {
+    this.stopArduPilot();
+    this.ap = ap;
     this.apAcc = 0; this.apRcT = -Infinity; this.apMissionSent = false; this.apRestored = false;
     this.apG.x = this.apG.y = this.apG.z = this.apA.x = this.apA.y = this.apA.z = 0; this.apN = 0;
     if (this.apStore.spec !== this.spec) this.apStore = { spec: this.spec, params: {}, mission: null };
     this.motorCmd.fill(0); this.armed = false;
-    this.log(`Ardu${v === 'plane' ? 'Plane' : 'Copter'} 4.7.2 starting (WebAssembly)`);
-    return this.ap;
   }
 
   stopArduPilot() { this.ap?.terminate(); this.ap = null; }

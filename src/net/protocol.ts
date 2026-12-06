@@ -72,14 +72,14 @@ export function parsePeer(v: any): PeerInfo | null {
   };
 }
 
-const mapId = (v: unknown): string | null => (typeof v === 'string' && MAP_ID_RE.test(v) ? v : null);
+const mapId = (v: unknown): string | null => (typeof v === 'string' && MAP_ID_RE.test(v) && !isLocalMapId(v) ? v : null);
 const epoch = (v: unknown): v is number => fin(v, 1e15) && v >= 0;
 const raceTime = (v: unknown): v is number => fin(v, HEAT_DURATION_MS) && v >= 0;
 const lapCount = (v: unknown): v is number => Number.isInteger(v) && (v as number) >= 0 && (v as number) <= MAX_HEAT_LAPS;
 
 function parseHeat(m: any): HeatState | null {
   const map = mapId(m?.map);
-  if (!map || isLocalMapId(map) || !epoch(m.id) || !Number.isInteger(m.id) || !lapCount(m.laps) || m.laps === 0
+  if (!map || !epoch(m.id) || !Number.isInteger(m.id) || !lapCount(m.laps) || m.laps === 0
     || !Array.isArray(m.racers) || m.racers.length > MAX_PLAYERS) return null;
   const phase = m.phase;
   if (phase === 'ready') {
