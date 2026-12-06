@@ -23,7 +23,7 @@ export interface QuakeFace {
 export interface QuakeLight { pos: Vec; value: number; range: number; color: Vec }
 export interface QuakeLevel {
   faces: QuakeFace[]; lights: QuakeLight[]; ambient: number; scale: number; textureBase: string;
-  textures?: Record<string, { file: string; w: number; h: number }>; // texture manifest (default: TEXTURES)
+  textures: Record<string, { file: string; w: number; h: number }>;
   textureUrl?: (file: string) => string; // resolves manifest files (map packages); default BASE_URL + textureBase + file
 }
 
@@ -308,6 +308,6 @@ export function quakeMapDef(text: string, o: QuakeMapOptions): MapDef {
     spawn: { pos: { x: sp[0], y: sp[1], z: groundZ }, yaw, groundZ },
     pilot: { x: sp[0], y: sp[1], z: groundZ + 1.6 },
     sun: { azimuthDeg: 200, elevationDeg: 55 }, sky: 'overcast', wakeZones: [], elevationM: 0, trees: [], windScale: 0.1,
-    quake: { faces, lights, ambient: o.ambient ?? Number(world.props.light ?? 0) ?? 0, scale: S, textureBase: o.textureBase ?? 'maps/quake/textures/' },
+    quake: { faces, lights, ambient: o.ambient ?? Number(world.props.light ?? 0) ?? 0, scale: S, textureBase: o.textureBase ?? 'maps/quake/textures/', textures: TEXTURES },
   };
 }

@@ -4,7 +4,6 @@
 // (BSD-3-Clause; see public/maps/freedoom/ATTRIBUTION.md).
 import communityIndex from '../../public/maps/community/index.json';
 import type { PackageSource } from './mapFormat';
-import { quakeMapDef } from './quakeMap';
 import { BoxPrim, fbm, MapDef, Prim, seededRandom } from './world';
 import { worldCupMap } from './worldCup';
 import { gymMap, mountainMap, nightMap, parkMap, practiceMap, TRAINING_CREDIT } from './training';
@@ -143,6 +142,17 @@ export interface MapEntry {
 
 const QUAKE_CREDIT = "id Software's original map source (GPL, released by John Romero 2006); textures: LibreQuake (BSD-3-Clause). Not affiliated with or endorsed by id Software or the LibreQuake project.";
 
+function quakeEntry(id: string, name: string, file: string, author: string): MapEntry {
+  return {
+    name, credit: `${author}. ${QUAKE_CREDIT}`, source: `maps/quake/${file}.map`,
+    build: () => { throw new Error(`map ${id} not loaded: await preloadMap first`); },
+    lib: async () => {
+      const { quakeMapDef } = await import('./quakeMap');
+      return (src) => quakeMapDef(src, { id, name, ambient: 40 });
+    },
+  };
+}
+
 export const MAP_LIST: Record<string, MapEntry> = {
   field: { name: 'FPV Grand Prix Stadium', credit: 'Original (this project, GPL-3.0-or-later); course sized from FAI F9 / MultiGP gate specs', build: fieldMap },
   // training maps (./training): procedural, original
@@ -153,14 +163,8 @@ export const MAP_LIST: Record<string, MapEntry> = {
   night: { name: 'Night Session — Floodlit race course', credit: TRAINING_CREDIT, build: nightMap },
   // fpvsim-map package (public/maps/bando/), generated from bandoMap() above and verified identical by tests/mapFormat.test.ts
   bando: { ...packageEntry('bando', { name: 'Bando — Abandoned Industrial', author: 'fpv-sim', license: 'GPL-3.0-or-later' }, () => httpSource(publicBase() + 'maps/bando/')), credit: 'Original (this project, GPL-3.0-or-later)', community: undefined },
-  'quake-e1m1': {
-    name: 'Quake E1M1 — The Slipgate Complex', credit: `E1M1 by id Software (level design: John Romero). ${QUAKE_CREDIT}`, source: 'maps/quake/e1m1.map',
-    build: (src) => quakeMapDef(src!, { id: 'quake-e1m1', name: 'Quake E1M1 — The Slipgate Complex', ambient: 40 }),
-  },
-  'quake-dm3': {
-    name: 'Quake DM3 — The Abandoned Base', credit: `DM3 by id Software. ${QUAKE_CREDIT}`, source: 'maps/quake/dm3.map',
-    build: (src) => quakeMapDef(src!, { id: 'quake-dm3', name: 'Quake DM3 — The Abandoned Base', ambient: 40 }),
-  },
+  'quake-e1m1': quakeEntry('quake-e1m1', 'Quake E1M1 — The Slipgate Complex', 'e1m1', 'E1M1 by id Software (level design: John Romero)'),
+  'quake-dm3': quakeEntry('quake-dm3', 'Quake DM3 — The Abandoned Base', 'dm3', 'DM3 by id Software'),
   'freedoom-map01': {
     name: 'Freedoom MAP01 — Hydroelectric Plant',
     credit: 'Freedoom Phase 2 MAP01 and its textures, © 2001-2024 Contributors to the Freedoom project (BSD-3-Clause). Not affiliated with or endorsed by the Freedoom project.',
